@@ -47,6 +47,7 @@ public class NetworkSettingsTests
         Assert.AreEqual(InspectorNetworkSettings.DefaultUpstreamPort, settings.Current.UpstreamProxyPort);
         Assert.IsTrue(settings.Current.EnableHttp2);
         Assert.IsTrue(settings.Current.EnableHttp3);
+        Assert.IsTrue(settings.Current.UseManagedStack);
         Assert.IsTrue(settings.Current.ReuseServerConnections);
         Assert.AreEqual(InspectorNetworkSettings.TlsDefault, settings.Current.OutboundTlsPreset);
         Assert.AreEqual(string.Empty, settings.Current.WinAuthHosts);
@@ -68,6 +69,69 @@ public class NetworkSettingsTests
         var json = File.ReadAllText(path);
         using var doc = JsonDocument.Parse(json);
         Assert.IsFalse(doc.RootElement.GetProperty("upstreamProxyEnabled").GetBoolean());
+    }
+
+    [TestMethod]
+    public async Task ManagedStack_IsOffUntilRequested_AndKillSwitchOrFipsKeepsPlatform()
+    {
+        string? previous = Environment.GetEnvironmentVariable("TITANIUM_MANAGED_STACK");
+        string? fingerprint = Environment.GetEnvironmentVariable("TITANIUM_TLS_FINGERPRINT");
+        Func<bool> savedFips = InterceptionService.FipsEnabled;
+        try
+        {
+            Environment.SetEnvironmentVariable("TITANIUM_MANAGED_STACK", null);
+            using var off = new InterceptionService(new RecordingSystemProxyController());
+            await off.StartAsync(IPAddress.Loopback, 0);
+            var offProxy = ProxyOf(off);
+            Assert.IsFalse(offProxy.UseManagedTlsStack);
+            Assert.IsFalse(offProxy.UseManagedQuicStack);
+            Assert.IsNull(off.ManagedStackReason);
+            off.Stop();
+
+            Environment.SetEnvironmentVariable("TITANIUM_TLS_FINGERPRINT", null);
+            using var on = new InterceptionService(new RecordingSystemProxyController()) { PreferManagedStack = true };
+            await on.StartAsync(IPAddress.Loopback, 0);
+            var onProxy = ProxyOf(on);
+            Assert.IsTrue(onProxy.UseManagedTlsStack);
+            Assert.IsTrue(onProxy.UseManagedQuicStack);
+            Assert.IsTrue(onProxy.UseChromeFingerprintForManagedTls);
+            Assert.IsNull(on.ManagedStackReason);
+            on.Stop();
+
+            Environment.SetEnvironmentVariable("TITANIUM_TLS_FINGERPRINT", "0");
+            using var plainHello = new InterceptionService(new RecordingSystemProxyController()) { PreferManagedStack = true };
+            await plainHello.StartAsync(IPAddress.Loopback, 0);
+            var plainProxy = ProxyOf(plainHello);
+            Assert.IsTrue(plainProxy.UseManagedTlsStack);
+            Assert.IsFalse(plainProxy.UseChromeFingerprintForManagedTls);
+            plainHello.Stop();
+            Environment.SetEnvironmentVariable("TITANIUM_TLS_FINGERPRINT", fingerprint);
+
+            Environment.SetEnvironmentVariable("TITANIUM_MANAGED_STACK", "0");
+            using var killed = new InterceptionService(new RecordingSystemProxyController()) { PreferManagedStack = true };
+            await killed.StartAsync(IPAddress.Loopback, 0);
+            var killedProxy = ProxyOf(killed);
+            Assert.IsFalse(killedProxy.UseManagedTlsStack);
+            Assert.IsFalse(killedProxy.UseManagedQuicStack);
+            Assert.AreEqual("TITANIUM_MANAGED_STACK=0", killed.ManagedStackReason);
+            killed.Stop();
+
+            Environment.SetEnvironmentVariable("TITANIUM_MANAGED_STACK", null);
+            InterceptionService.FipsEnabled = static () => true;
+            using var fips = new InterceptionService(new RecordingSystemProxyController()) { PreferManagedStack = true };
+            await fips.StartAsync(IPAddress.Loopback, 0);
+            var fipsProxy = ProxyOf(fips);
+            Assert.IsFalse(fipsProxy.UseManagedTlsStack);
+            Assert.IsFalse(fipsProxy.UseManagedQuicStack);
+            Assert.AreEqual("FIPS", fips.ManagedStackReason);
+            fips.Stop();
+        }
+        finally
+        {
+            InterceptionService.FipsEnabled = savedFips;
+            Environment.SetEnvironmentVariable("TITANIUM_MANAGED_STACK", previous);
+            Environment.SetEnvironmentVariable("TITANIUM_TLS_FINGERPRINT", fingerprint);
+        }
     }
 
     [TestMethod]

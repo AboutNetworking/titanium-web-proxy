@@ -82,8 +82,10 @@ public sealed class ListenerConfig
     public bool DecryptSsl { get; set; }
 
     /// <summary>
-    ///     Endpoint kind: <c>explicit</c> (default when no forwardHost), <c>transparent</c>,
-    ///     <c>socks</c>, <c>quic</c>, <c>masque</c>, <c>udp</c>, or <c>webtransport</c>. When null, classic ForwardHost rules choose transparent vs explicit.
+    ///     Endpoint kind: <c>explicit</c> (default when no forwardHost), <c>explicit-quic</c>,
+    ///     <c>transparent</c>, <c>transparent-quic</c>, <c>socks</c>, <c>quic</c> (same as
+    ///     <c>transparent-quic</c>), <c>masque</c>, <c>udp</c>, or <c>webtransport</c>. When null,
+    ///     classic ForwardHost rules choose transparent vs explicit.
     /// </summary>
     public string? Type { get; set; }
 
@@ -91,6 +93,15 @@ public sealed class ListenerConfig
     public string? ForwardHost { get; set; }
 
     public int? ForwardPort { get; set; }
+
+    /// <summary>
+    ///     Origin scheme for <see cref="ForwardHost" />. <see langword="null" /> or <see langword="false" />
+    ///     keeps the classic TLS-terminate-to-cleartext shape (default port 80). <see langword="true" />
+    ///     on a TLS-terminating listener re-encrypts to the origin instead (default port 443), so an
+    ///     HTTPS origin keeps its own TLS and its own ALPN and HTTP/2 stays negotiable end to end.
+    ///     Ignored on a plain listener, which is cleartext on both legs.
+    /// </summary>
+    public bool? ForwardHttps { get; set; }
 
     /// <summary>When false, forces <c>ProxyServer.EnableHttp2=false</c>. Null inherits proxy default.</summary>
     public bool? EnableHttp2 { get; set; }
@@ -200,6 +211,15 @@ public sealed class ListenerConfig
     /// <summary>CONNECT-UDP limits for a <c>type: masque</c> listener. Null keeps the safe defaults.</summary>
     public MasqueListenerConfig? Masque { get; set; }
 
+    /// <summary>
+    ///     <c>type: socks</c> only. The SOCKS greeting credentials this listener accepts, plus whether it offers
+    ///     RFC 1961 GSS-API. Null leaves the listener unauthenticated.
+    /// </summary>
+    public ListenerAuthConfig? Auth { get; set; }
+
+    /// <summary><c>type: socks</c> only. Protocol knobs. Null keeps the defaults.</summary>
+    public SocksListenerConfig? Socks { get; set; }
+
     /// <summary>Pinned origin for a <c>type: webtransport</c> listener.</summary>
     public WebTransportListenerConfig? WebTransport { get; set; }
 
@@ -246,6 +266,12 @@ public sealed class AltSvcConfig
 
     /// <summary>Advertised UDP port when it differs from the bound port.</summary>
     public int? Port { get; set; }
+
+    /// <summary>
+    ///     Authority host placed in the Alt-Svc value (<c>h3="host:port"</c>).
+    ///     Null keeps the same-host form (<c>h3=":port"</c>).
+    /// </summary>
+    public string? Host { get; set; }
 }
 
 /// <summary>One MASQUE basic-auth user. The password is read from the named environment variable, never from the file.</summary>
@@ -278,6 +304,47 @@ public sealed class MasqueListenerConfig
     public int? MaxDatagramsPerSecond { get; set; }
 
     public int? MaxBytesPerSecond { get; set; }
+}
+
+/// <summary>Credentials a <c>type: socks</c> listener accepts in the RFC 1928 greeting.</summary>
+public sealed class ListenerAuthConfig
+{
+    /// <summary>
+    ///     Static <c>username:password</c> pairs accepted through RFC 1929. Use <see cref="UsersFile" /> for a
+    ///     mounted secret instead of inline credentials in a committed config.
+    /// </summary>
+    public IList<string>? Users { get; set; }
+
+    /// <summary>File holding one <c>username:password</c> pair per line, read at startup.</summary>
+    public string? UsersFile { get; set; }
+
+    /// <summary>
+    ///     Offer RFC 1961 GSS-API (<c>0x01</c>) on the SOCKS greeting, so a client can authenticate with the
+    ///     platform Negotiate/Kerberos credential instead of a username and password.
+    /// </summary>
+    public bool Gssapi { get; set; }
+
+    /// <summary>Package the GSS-API acceptor offers. Null keeps <c>server.proxyAuth.negotiatePackage</c>.</summary>
+    public string? GssapiPackage { get; set; }
+}
+
+/// <summary>Protocol knobs for a <c>type: socks</c> listener. Null fields keep the defaults.</summary>
+public sealed class SocksListenerConfig
+{
+    /// <summary>Seconds a client has to finish the greeting, authentication, and request. Default 30.</summary>
+    public int? HandshakeTimeoutSeconds { get; set; }
+
+    /// <summary>Seconds a <c>BIND</c> waits for the expected peer. Default 60.</summary>
+    public int? BindTimeoutSeconds { get; set; }
+
+    /// <summary>Only accept a <c>BIND</c> peer from the address the client named. Default false.</summary>
+    public bool? BindRequiresExpectedAddress { get; set; }
+
+    /// <summary>
+    ///     Verify a <c>CONNECT</c> target with a real TCP connect before granting, so an unreachable target
+    ///     produces a SOCKS error code. Default false (the interception pipeline connects the target).
+    /// </summary>
+    public bool? VerifyConnectBeforeReply { get; set; }
 }
 
 /// <summary>Pinned HTTP origin for a WebTransport terminate listener. The client does not choose the host.</summary>

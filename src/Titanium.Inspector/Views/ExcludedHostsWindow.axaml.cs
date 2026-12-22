@@ -145,7 +145,11 @@ public partial class ExcludedHostsWindow : Window
                       ?? Array.Empty<DecryptFailureBypassEntry>();
         var active = entries.Where(e => e.BypassActive).ToList();
         LearnedList.ItemsSource = active
-            .Select(e => FormatLearnedDisplay(e))
+            .Select(e => FormatLearnedRow(
+                e,
+                SessionDisplayFormat.Clock,
+                TimeZoneInfo.Local,
+                _interception?.GetLearnedBypassProcessInfo(e.Host)))
             .ToList();
         LearnedList.Tag = active;
         LearnedEmptyText.IsVisible = active.Count == 0;
@@ -171,7 +175,51 @@ public partial class ExcludedHostsWindow : Window
         FormatLearnedDisplay(e, SessionDisplayFormat.Clock, TimeZoneInfo.Local);
 
     internal static string FormatLearnedDisplay(DecryptFailureBypassEntry e, InspectorClock clock, TimeZoneInfo zone) =>
-        $"{e.Host}  ·  Decrypt failure  ·  {SessionDisplayFormat.FormatAbsolute(SessionDisplayFormat.AsUtc(e.LearnedAtUtc), clock, zone)}";
+        FormatLearnedDisplay(e, clock, zone, process: null);
+
+    internal static string FormatLearnedDisplay(
+        DecryptFailureBypassEntry e,
+        InspectorClock clock,
+        TimeZoneInfo zone,
+        LearnedBypassProcessInfo? process) =>
+        FormatLearnedRow(e, clock, zone, process).Summary;
+
+    /// <summary>
+    /// Builds the two-line learned-host row: host, then process / reason / timestamp. The reason is the
+    /// localized description of why the host was learned, so an HTTP block is not shown as a generic
+    /// decrypt failure. Unknown reasons keep the historical generic label.
+    /// </summary>
+    internal static LearnedHostRow FormatLearnedRow(
+        DecryptFailureBypassEntry e,
+        InspectorClock clock,
+        TimeZoneInfo zone,
+        LearnedBypassProcessInfo? process)
+    {
+        var when = SessionDisplayFormat.FormatAbsolute(SessionDisplayFormat.AsUtc(e.LearnedAtUtc), clock, zone);
+        return new LearnedHostRow(e.Host, FormatProcessLabel(process), FormatReasonLabel(e.Reason), when);
+    }
+
+    /// <summary>
+    /// Localized reason text for a learned-bypass entry. Falls back to the generic label for
+    /// <see cref="DecryptFailureBypassReason.Unknown" /> and for a value this build does not know.
+    /// </summary>
+    internal static string FormatReasonLabel(DecryptFailureBypassReason reason) => reason switch
+    {
+        DecryptFailureBypassReason.Http403Block => LanguageService.Get("excluded.reason.http403"),
+        DecryptFailureBypassReason.Http429Block => LanguageService.Get("excluded.reason.http429"),
+        DecryptFailureBypassReason.CertificateRejected => LanguageService.Get("excluded.reason.certificate"),
+        DecryptFailureBypassReason.OriginTlsFailure => LanguageService.Get("excluded.reason.originTls"),
+        _ => LanguageService.Get("excluded.reason.generic")
+    };
+
+    private static string? FormatProcessLabel(LearnedBypassProcessInfo? process)
+    {
+        if (process is null || string.IsNullOrWhiteSpace(process.ProcessName))
+            return null;
+
+        var kind = process.IsBrowser ? "browser" : "app";
+        return process.ProcessName + " (" + kind + ")";
+    }
 
     private DecryptFailureBypassEntry? SelectedLearned()
     {

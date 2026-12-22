@@ -14,6 +14,8 @@ param(
         'compare-bodies', 'compare-post', 'compare-lossy', 'compare-tls-cost', 'compare-arch', 'compare-grpc',
         'compare-ws-h1tls', 'compare-ws-h2', 'compare-saturation',
         'compare-editions',
+        'compare-bulk', 'compare-sse', 'compare-headers', 'compare-tunnels', 'compare-scale',
+        'compare-managed-vs-platform', 'compare-cli',
         'origin-direct', 'explicit-pool-sweep',
         'reverse-http1', 'bare-reverse-http1', 'nginx-reverse-http1', 'haproxy-reverse-http1', 'envoy-reverse-http1', 'yarp-reverse-http1',
         'reverse-http1-tls', 'bare-reverse-http1-tls', 'nginx-reverse-http1-tls', 'haproxy-reverse-http1-tls', 'envoy-reverse-http1-tls', 'yarp-reverse-http1-tls',
@@ -83,6 +85,8 @@ param(
     [string] $ArmShard = 'all',
     [string] $ArmContains = '',
     [string] $ArmExcludes = '',
+    # core | exotic | all. Empty falls back to RPS_TIER, then to all.
+    [string] $Tier = '',
     [string] $ResultsDir,
     [ValidateSet('GET', 'POST')]
     [string] $Method = 'GET',
@@ -94,6 +98,9 @@ param(
     [switch] $SkipBuild,
     [switch] $BombardierCheck,
     [switch] $NoStopOnSloFail,
+    # Ramp the proxy on the platform TLS/QUIC stacks instead of the shipping managed default
+    # (probe --platform-stack). The managed-vs-platform gate runs the same rows twice, once per stack.
+    [switch] $PlatformStack,
     [int]    $ArmTimeoutMin = 0
 )
 
@@ -107,9 +114,21 @@ if (-not $ResultsDir) {
     $ResultsDir = Join-Path $PSScriptRoot 'results'
 }
 
+# Comparison-group tier: -Tier wins, then RPS_TIER (set by rps-suite.yml), then all.
+# The probe owns the (mode, key) → tier mapping; this only validates the token so a typo
+# fails here instead of silently running every row.
+$tierText = if ($Tier) { $Tier } elseif ($env:RPS_TIER) { $env:RPS_TIER } else { 'all' }
+$Tier = switch ($tierText.Trim().ToLowerInvariant()) {
+    'core' { 'core' }
+    'exotic' { 'exotic' }
+    'all' { 'all' }
+    '' { 'all' }
+    default { throw "-Tier must be core, exotic or all (got '$tierText')" }
+}
+
 Write-Host ''
 Write-Host 'RpsLoadProbe — close browsers / heavy apps before a publishable run.' -ForegroundColor Yellow
-Write-Host "Mode=$Mode  concurrency=$Concurrency  warmup=${WarmupSec}s  duration=${DurationSec}s  repeats=$Repeats  arm-shard=$ArmShard$(if ($ArmContains) { "  arm-contains=$ArmContains" })$(if ($ArmExcludes) { "  arm-excludes=$ArmExcludes" })" -ForegroundColor Cyan
+Write-Host "Mode=$Mode  tier=$Tier  concurrency=$Concurrency  warmup=${WarmupSec}s  duration=${DurationSec}s  repeats=$Repeats  arm-shard=$ArmShard$(if ($ArmContains) { "  arm-contains=$ArmContains" })$(if ($ArmExcludes) { "  arm-excludes=$ArmExcludes" })$(if ($PlatformStack) { '  stack=platform' } else { '  stack=managed (shipping default)' })" -ForegroundColor Cyan
 Write-Host ''
 
 if (-not $SkipBuild) {
@@ -117,8 +136,12 @@ if (-not $SkipBuild) {
     & dotnet build -c Release $project --warnaserror
     if ($LASTEXITCODE -ne 0) { throw 'RpsLoadProbe build failed' }
 
-    $needsCli = $Mode -match '^(compare-editions|twp-cli-)'
-    if ($needsCli -or $Mode -eq 'compare-editions') {
+    # Modes whose arm set contains a shipped-CLI twin. TitaniumCliHost locates titanium.dll, so the
+    # CLI must be built first or every twp-cli-* arm fails to start. compare-tls-cost carries the
+    # shipped-CLI resumption row (twp-cli-reverse-http1-tls-nc-resume); omitting it here made that
+    # row exit early with "Could not locate titanium.dll" and leave the shard with no rows.
+    $needsCli = $Mode -match '^(compare-editions|compare-cli|compare-bulk|compare-tunnels|compare-scale|compare-tls-cost|twp-cli-)'
+    if ($needsCli) {
         $cliProj = Join-Path $repoRoot 'src/Titanium.Cli/Titanium.Cli.csproj'
         Write-Host 'Building Titanium.Cli Release...' -ForegroundColor Cyan
         & dotnet build -c Release $cliProj --warnaserror
@@ -180,6 +203,7 @@ New-Item -ItemType Directory -Path $ResultsDir -Force | Out-Null
 $probeArgs = $probePrefix + @(
     '--ramp',
     '--mode', $Mode,
+    '--tier', $Tier,
     '--concurrency', $Concurrency,
     '--warmup-sec', $WarmupSec,
     '--duration-sec', $DurationSec,
@@ -190,6 +214,19 @@ $probeArgs = $probePrefix + @(
     '--delay-ms', $DelayMs,
     '--loss-percent', $LossPercent
 )
+# RPS_CLIENT_TLS / TWP_PROBE_CLIENT_TLS select the load-generator TLS stack. 'managed' is the
+# TitaniumHttpHandler path (labelled titanium-httpclient) and skips the macOS platform TLS 1.3
+# problem, so the macOS legs can run the TCP TLS rows. Empty keeps dotnet-httpclient.
+$clientTls = if ($env:RPS_CLIENT_TLS) { $env:RPS_CLIENT_TLS.Trim().ToLowerInvariant() } else { '' }
+if ($clientTls -and $clientTls -ne 'dotnet' -and $clientTls -ne 'default') {
+    if ($clientTls -ne 'managed') { throw "RPS_CLIENT_TLS must be managed or dotnet (got '$clientTls')" }
+    $probeArgs += @('--client-tls', 'managed')
+}
+# Shipping default is the managed TLS/QUIC stack, so only the platform side passes a flag. Read
+# RPS_PLATFORM_STACK too, so a workflow can select the stack with an env var like the other inputs.
+if ($PlatformStack -or ($env:RPS_PLATFORM_STACK -and $env:RPS_PLATFORM_STACK -notin @('0', 'false', 'False'))) {
+    $probeArgs += '--platform-stack'
+}
 if ($ArmContains) {
     $probeArgs += @('--arm-contains', $ArmContains)
 }

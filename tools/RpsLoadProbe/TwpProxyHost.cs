@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Quic;
 using System.Security.Authentication;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Options;
 using Titanium.Web.Proxy.Network;
 using Titanium.Web.Proxy.RpsLoadProbe.Support;
 
@@ -32,6 +33,31 @@ internal sealed class TwpProxyHost : IDisposable
             ForwardHost = "127.0.0.1",
             ForwardPort = originHttpPort,
             // Must be explicit: cleartext H1 uses !ForwardCleartext as originIsHttps.
+            ForwardCleartext = true,
+            MaxCachedConnections = 256
+        };
+        proxy.AddEndPoint(endPoint);
+        proxy.Start();
+        return new TwpProxyHost(proxy, endPoint.Port, $"http://127.0.0.1:{endPoint.Port}/", isExplicitProxy: false);
+    }
+
+    /// <summary>
+    /// Cleartext reverse whose origin dial goes through a loopback explicit HTTP hop.
+    /// <paramref name="upstreamPort"/> is that hop. Loopback is not bypassed, so the sample
+    /// pays for both hops.
+    /// </summary>
+    public static TwpProxyHost StartReverseHttp1ViaUpstream(int originHttpPort, int upstreamPort)
+    {
+        var proxy = CreateBaseProxy(enableHttp2: false, enableHttp3: false);
+        proxy.UpStreamHttpProxy = new ExternalProxy("127.0.0.1", upstreamPort)
+        {
+            BypassLocalhost = false,
+            ProxyType = ExternalProxyType.Http
+        };
+        var endPoint = new TransparentProxyEndPoint(IPAddress.Loopback, 0, decryptSsl: false)
+        {
+            ForwardHost = "127.0.0.1",
+            ForwardPort = originHttpPort,
             ForwardCleartext = true,
             MaxCachedConnections = 256
         };
@@ -763,6 +789,59 @@ internal sealed class TwpProxyHost : IDisposable
     }
 
     /// <summary>
+    /// Explicit cleartext proxy with a raw <c>CONNECT</c> relay and no interception: the tunnel arms
+    /// send non-HTTP bytes through it, so the arm measures the relay and not an HTTP parse.
+    /// </summary>
+    public static TwpProxyHost StartConnectTunnel(int? maxCachedConnections = null)
+    {
+        var proxy = CreateBaseProxy(enableHttp2: false, enableHttp3: false, maxCachedConnections);
+        var endPoint = new ExplicitProxyEndPoint(IPAddress.Loopback, 0, decryptSsl: false);
+        proxy.AddEndPoint(endPoint);
+        proxy.Start();
+        return new TwpProxyHost(proxy, endPoint.Port, $"http://127.0.0.1:{endPoint.Port}/", isExplicitProxy: true);
+    }
+
+    /// <summary>SOCKS5 listener that relays <c>CONNECT</c> to the address the client names.</summary>
+    public static TwpProxyHost StartSocks5Tunnel()
+    {
+        var proxy = CreateBaseProxy(enableHttp2: false, enableHttp3: false);
+        var endPoint = new SocksProxyEndPoint(IPAddress.Loopback, 0, decryptSsl: false);
+        proxy.AddEndPoint(endPoint);
+        proxy.Start();
+        // The listen URL is only for readiness probing and CSV context: a SOCKS listener has no HTTP
+        // surface, so the tunnel generator dials host:port directly.
+        return new TwpProxyHost(proxy, endPoint.Port, $"http://127.0.0.1:{endPoint.Port}/", isExplicitProxy: true);
+    }
+
+    /// <summary>
+    /// MASQUE <c>CONNECT-UDP</c> listener with auth and private-target blocking off, and the UDP echo
+    /// port allowed, so the client's <c>/.well-known/masque/udp/127.0.0.1/{port}/</c> tunnel opens.
+    /// </summary>
+    public static TwpProxyHost StartMasqueConnectUdp(int udpEchoPort)
+    {
+        if (!QuicListener.IsSupported)
+            throw new PlatformNotSupportedException("QuicListener is not supported on this platform.");
+
+        var proxy = CreateBaseProxy(enableHttp2: true, enableHttp3: false);
+        ConfigureSharedTestCa(proxy);
+
+        var endPoint = new MasqueProxyEndPoint(IPAddress.Loopback, 0)
+        {
+            GenericCertificate = LoopbackCertificateAuthority.ServerCertificate
+        };
+        endPoint.Options.RequireAuth = false;
+        endPoint.Options.BlockPrivateTargets = false;
+        endPoint.Options.AllowedPorts = [udpEchoPort];
+        endPoint.Options.MaxDatagramsPerSecond = 1_000_000;
+        endPoint.Options.MaxBytesPerSecond = 1_000_000_000;
+        endPoint.Options.MaxTunnels = 4096;
+        endPoint.Options.MaxTunnelsPerClient = 4096;
+        proxy.AddEndPoint(endPoint);
+        proxy.Start();
+        return new TwpProxyHost(proxy, endPoint.Port, $"https://127.0.0.1:{endPoint.Port}/", isExplicitProxy: false);
+    }
+
+    /// <summary>
     /// Lossy H2 HOL: advertise MaxConcurrentStreams=8 so HttpClient opens multiple TCP connections.
     /// Tiny-GET keeps the default (256) — hardcoding 8 on NullOriginStream taxed Win tiny-GET bridges.
     /// </summary>
@@ -773,8 +852,8 @@ internal sealed class TwpProxyHost : IDisposable
         int? maxCachedConnections = null, int? maxConcurrentStreamsPerConnection = null)
     {
         var proxy = new ProxyServer(false, false, false);
-        // RPS TLS rows are TLS 1.3 on every OS. The product default still allows 1.2.
-        proxy.SupportedSslProtocols = SslProtocols.Tls13;
+        // RPS TLS rows are TLS 1.3 on every OS unless --tls12 / TWP_RPS_TLS12=1. The product default still allows 1.2.
+        proxy.SupportedSslProtocols = TitaniumCliHost.ProbeSslProtocol;
         // Benchmark arms model reverse-style MITM (handler header add only), not explicit-proxy Via.
         proxy.ViaHeaderPseudonym = string.Empty;
         // Saturation runs must not format or enqueue diagnostics on session threads.
@@ -844,18 +923,70 @@ internal sealed class TwpProxyHost : IDisposable
             && rt >= 0)
             proxy.RequestTimeoutSeconds = rt;
 
+        // Per-role Nagle A/B for sub-plan 11 Part C. Unset keeps the product default (NoDelay on both roles);
+        // "0" turns TCP_NODELAY off for that role so the kernel may coalesce back-to-back small writes.
+        if (Environment.GetEnvironmentVariable("TWP_RPS_CLIENT_NODELAY") is { Length: > 0 } clientNoDelay)
+            proxy.ClientNoDelay = clientNoDelay != "0";
+        if (Environment.GetEnvironmentVariable("TWP_RPS_ORIGIN_NODELAY") is { Length: > 0 } originNoDelay)
+            proxy.OriginNoDelay = originNoDelay != "0";
+
         proxy.MaxCachedConnections = maxCachedConnections ?? 256;
+        // Set by the expect-100-continue arm only (see Strict100ContinueEnvironmentVariable): that
+        // arm measures the strict interim handshake, and the product default drains the body first.
+        proxy.Enable100ContinueBehaviour = string.Equals(
+            Environment.GetEnvironmentVariable(TitaniumCliHost.Strict100ContinueEnvironmentVariable), "1",
+            StringComparison.Ordinal);
         // Lossy H2 HOL: cap client streams so EnableMultipleHttp2Connections spreads across TCP
         // connections (NullOriginStream omits SETTINGS_MAX_CONCURRENT_STREAMS; Http2Helper appends this).
         if (maxConcurrentStreamsPerConnection is { } maxStreams)
             proxy.ResourceLimits = proxy.ResourceLimits.WithMaxConcurrentStreamsPerConnection(maxStreams);
+        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable(ProxyResourceLimits.MaxOriginQuicConnectionsEnvVar)))
+        {
+            Console.Error.WriteLine(
+                "rps: MaxOriginQuicConnectionsPerAuthority=" +
+                proxy.ResourceLimits.EffectiveMaxOriginQuicConnectionsPerAuthority());
+        }
         // New-connection TLS arms pay setsockopt keepalive on every accept; Kestrel does not.
         // Keep-alive reverse RPS is unaffected (connections already long-lived).
         proxy.EnableTcpKeepAlive = false;
         // New-connection TLS: skip ConcurrentDictionary session-CTS tracking (Stop still disposes).
         proxy.TrackSessionCancellations = false;
 
+        // TWP_RPS_MANAGED_STACK selects the stacks before Start. "1" forces the managed stacks,
+        // "0" forces the platform stacks (SslStream and MsQuic), and unset leaves the product default.
+        var managedStack = Environment.GetEnvironmentVariable(TitaniumCliHost.ManagedStackEnvironmentVariable);
+        if (managedStack == "0")
+        {
+            proxy.UseManagedTlsStack = false;
+            proxy.UseManagedQuicStack = false;
+            Console.Error.WriteLine("rps: UseManagedTlsStack=0 UseManagedQuicStack=0 (SslStream/MsQuic)");
+        }
+        else if (managedStack == "1")
+        {
+            proxy.UseManagedTlsStack = true;
+            proxy.UseManagedQuicStack = true;
+            Console.Error.WriteLine("rps: UseManagedTlsStack=1 UseManagedQuicStack=1");
+        }
+        else
+        {
+            Console.Error.WriteLine(
+                "rps: UseManagedTlsStack=" + (proxy.UseManagedTlsStack ? "1" : "0") +
+                " UseManagedQuicStack=" + (proxy.UseManagedQuicStack ? "1" : "0") +
+                " (product default)");
+        }
+
+        ApplyLinuxTransport(proxy);
+
         return proxy;
+    }
+
+    private static void ApplyLinuxTransport(ProxyServer proxy)
+    {
+        if (TitaniumCliHost.ResolveLinuxTransport() is not { } mode)
+            return;
+
+        proxy.LinuxTransport = mode;
+        Console.Error.WriteLine("rps: LinuxTransport=" + mode);
     }
 
     /// <summary>
@@ -915,8 +1046,14 @@ internal sealed class TwpProxyHost : IDisposable
     /// <summary>
     /// Pin a leaf + warm <see cref="System.Net.Security.SslStreamCertificateContext"/> so the first
     /// handshake does not pay cert creation / chain build on the critical path.
-    /// Prefer the shared loopback RSA leaf (same material YARP/Kestrel UseHttps uses) so
-    /// compare-tls-cost new-connection is not an ECDSA-vs-RSA Schannel bake-off.
+    /// <para>
+    /// The leaf is the shared loopback RSA-2048 certificate, the same material YARP's <c>UseHttps</c> and
+    /// the native peers serve, so the new-connection rows compare one key type instead of turning into an
+    /// ECDSA-vs-RSA handshake bake-off. This holds on both stacks: the managed one, and the platform
+    /// <c>SslStream</c> backend that <c>TWP_RPS_MANAGED_STACK=0</c> selects. The CLI twin pins the same
+    /// algorithm on its listener (see <c>TitaniumCliHost.AppendPeerLeafKeyAlgorithm</c>), because
+    /// <c>ApplyFastColdStartLeafSettings</c> would otherwise mint ECDSA leaves for that row only.
+    /// </para>
     /// </summary>
     private static void WarmTlsTerminateCertificate(ProxyServer proxy, TransparentProxyEndPoint endPoint,
         string certName)
@@ -941,5 +1078,30 @@ internal sealed class TwpProxyHost : IDisposable
     {
         proxyServer.Stop();
         proxyServer.Dispose();
+    }
+}
+
+/// <summary>Owns a front proxy and the loopback hop it dials. The front stops first.</summary>
+internal sealed class ProxyAndHop : IDisposable
+{
+    private readonly IDisposable front;
+    private readonly IDisposable hop;
+
+    public ProxyAndHop(IDisposable front, IDisposable hop)
+    {
+        this.front = front;
+        this.hop = hop;
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            front.Dispose();
+        }
+        finally
+        {
+            hop.Dispose();
+        }
     }
 }

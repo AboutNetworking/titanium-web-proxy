@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network;
 
 namespace Titanium.Web.Proxy.Network.Tcp;
 
@@ -18,6 +19,8 @@ namespace Titanium.Web.Proxy.Network.Tcp;
 internal class TcpClientConnection : IDisposable
 {
     private readonly Socket? tcpClientSocket;
+
+    private Stream? _transport;
 
     private int disposed; // 0 = live, 1 = disposed (Interlocked)
 
@@ -35,6 +38,11 @@ internal class TcpClientConnection : IDisposable
         if (ProxyProtocolForwarded.TryTake(tcpClientSocket, out var forwarded))
         {
             ForwardedRemoteEndPoint = forwarded;
+        }
+
+        if (ProxyProtocolForwarded.TryTakeHeader(tcpClientSocket, out var header) && header is not null)
+        {
+            ClientProxyProtocolHeader = header;
         }
 
         ProxyServer = proxyServer;
@@ -92,6 +100,18 @@ internal class TcpClientConnection : IDisposable
                                      ?? tcpClientSocket?.LocalEndPoint
                                      ?? throw new InvalidOperationException("Client connection has no local endpoint.");
 
+    /// <summary>
+    ///     The underlying client socket, or <see langword="null" /> for a socket-less (QUIC) connection.
+    ///     Exposed so a transparent-redirect resolver can read the connection's NAT state.
+    /// </summary>
+    internal Socket? ClientSocket => tcpClientSocket;
+
+    /// <summary>
+    ///     True once the client descriptor has been handed to the inline reactor, which now owns and closes it.
+    ///     The session path must not touch or close the socket after this point.
+    /// </summary>
+    internal bool SocketOwnershipTransferred { get; set; }
+
     public EndPoint RemoteEndPoint => ForwardedRemoteEndPoint
                                       ?? RemoteEndPointOverride
                                       ?? tcpClientSocket?.RemoteEndPoint
@@ -105,6 +125,39 @@ internal class TcpClientConnection : IDisposable
     ///     True when this client spoke prior-knowledge cleartext HTTP/2 (h2c) rather than TLS ALPN <c>h2</c>.
     /// </summary>
     internal bool Http2CleartextClient { get; set; }
+
+    /// <summary>
+    ///     The original (pre-NAT) destination a listener's <see cref="Network.Quic.IOriginalDestinationResolver" />
+    ///     recovered for this connection, or <see langword="null" /> when the listener has no resolver or
+    ///     the resolver declined.
+    ///     <para>
+    ///         This is the connect target for a NAT-redirected transparent listener: it outranks the
+    ///         endpoint's static <c>ForwardHost</c> because it names the actual origin the client aimed
+    ///         at, which is the whole point of interception.
+    ///     </para>
+    /// </summary>
+    internal (string HostName, int Port)? OriginalDestination { get; set; }
+
+    /// <summary>
+    ///     The PROXY protocol preamble this connection arrived with, when it carried TLVs. Null when the
+    ///     listener does not accept a preamble, when none was sent, or when it carried addresses only.
+    /// </summary>
+    internal ProxyProtocolHeader? ClientProxyProtocolHeader { get; private set; }
+
+    /// <summary>
+    ///     Per-connection downstream Negotiate/NTLM/Kerberos acceptor state, keyed implicitly by this
+    ///     connection's <see cref="Id" />. A connection-oriented handshake binds every leg to one client
+    ///     connection, so the acceptor lives exactly as long as that connection and is disposed with it
+    ///     (see <see cref="Dispose(bool)" />) — including when the handshake completes, so the platform
+    ///     security-context handle is never held for the life of the process.
+    /// </summary>
+    internal Auth.ProxyNegotiateAcceptor? DownstreamNegotiate { get; set; }
+
+    /// <summary>
+    ///     Identity proved by a completed RFC 1961 SOCKS5 GSS-API greeting on this connection. Null when the
+    ///     client authenticated another way, or when the platform provider reported no identity.
+    /// </summary>
+    internal System.Security.Principal.IIdentity? SocksGssapiIdentity { get; set; }
 
     public void Dispose()
     {
@@ -120,6 +173,12 @@ internal class TcpClientConnection : IDisposable
         {
             ClientCertificate?.Dispose();
             ClientCertificate = null;
+
+            // Release the per-connection downstream negotiation context, if a handshake was abandoned
+            // mid-flight. A completed handshake has already released it.
+            DownstreamNegotiate?.Dispose();
+            DownstreamNegotiate = null;
+
             // Prefer peer-first close (push TIME_WAIT to the client) only when explicitly requested.
             // Default TcpTimeWaitSeconds==0: close immediately — matches Kestrel SocketConnection
             // and avoids scheduling ~1 Task.Delay per new-connection handshake onto the worker pool.
@@ -148,11 +207,31 @@ internal class TcpClientConnection : IDisposable
     private void CloseClientSocket(int lingerSeconds)
     {
         if (tcpClientSocket == null) return;
+        if (SocketOwnershipTransferred) return;
         try
         {
             // Abortive RST when lingerSeconds==0 — applied at close so accept→TLS does not
             // pay setsockopt; omitting linger falls back to graceful FIN / TIME_WAIT.
             tcpClientSocket.LingerState = new LingerOption(true, lingerSeconds);
+        }
+        catch (ObjectDisposedException)
+        {
+            // The owning stream already closed the handle.
+        }
+        catch (SocketException)
+        {
+            // Socket already half-closed / reset by the peer.
+        }
+
+        // An io_uring registration still holds DangerousAddRef until -ECANCELED. Socket.Close
+        // would spin in CloseAsIs until that ref drops. The stream closes after DangerousRelease.
+        if (LinuxIoUringStream.TryTakeSocketClose(_transport))
+        {
+            return;
+        }
+
+        try
+        {
             tcpClientSocket.Close();
         }
         catch (ObjectDisposedException)
@@ -182,10 +261,14 @@ internal class TcpClientConnection : IDisposable
         ClientCertificate?.Dispose();
         ClientCertificate = null;
 
+        DownstreamNegotiate?.Dispose();
+        DownstreamNegotiate = null;
+
         if (trackClientConnectionCount)
             ProxyServer.UpdateClientConnectionCount(false);
 
         if (tcpClientSocket == null) return;
+        if (SocketOwnershipTransferred) return;
         try
         {
             tcpClientSocket.LingerState = new LingerOption(false, 0);
@@ -196,6 +279,11 @@ internal class TcpClientConnection : IDisposable
             catch (SocketException)
             {
                 // Already half-closed / reset by peer.
+            }
+
+            if (LinuxIoUringStream.TryTakeSocketClose(_transport))
+            {
+                return;
             }
 
             tcpClientSocket.Close();
@@ -222,9 +310,12 @@ internal class TcpClientConnection : IDisposable
         if (tcpClientSocket == null)
             throw new InvalidOperationException(
                 "GetStream() is not supported on non-TCP connections. Use the QUIC stream API directly.");
-        // ownsSocket:true — HttpClientStream dispose closes the handle. Connection.Dispose then
+        // One transport per socket. A second call used to build another NetworkStream over the same
+        // handle; an epoll registration can be added only once, so the later call must share it.
+        // ownsSocket:true — disposing the transport closes the handle. Connection.Dispose then
         // may race; CloseClientSocket treats ObjectDisposedException as expected (no ReportBenign).
-        return new NetworkStream(tcpClientSocket, ownsSocket: true);
+        return _transport ??= TcpTransportFactory.CreateTcpTransport(
+            tcpClientSocket, ownsSocket: true, ProxyServer.LinuxTransport, ProxyServer.EffectiveIoUringShards(), ProxyServer.EffectiveIoUringBuffers());
     }
 
     public int GetProcessId(ProxyEndPoint endPoint)

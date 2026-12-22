@@ -5,6 +5,7 @@ using System.Net.Quic;
 using System.Net.Security;
 using System.Threading;
 using System.Threading.Tasks;
+using Titanium.Quic;
 using Titanium.Web.Proxy.Diagnostics;
 using Titanium.Web.Proxy.Http3;
 using Titanium.Web.Proxy.Models;
@@ -23,9 +24,11 @@ internal sealed class QuicServerConnection : IAsyncDisposable
     private int _disposalScheduled;
     private int _firstUseClaimed;
     private int _inFlightStreams;
+    private int _creditExhausted;
     private long lastResponseTicks;
     private Func<long>? clock;
     private Http3OriginClientSession? _http3ClientSession;
+    private readonly ManagedQuicConnection? _managed;
 
     internal QuicServerConnection(
         ProxyServer proxyServer,
@@ -85,13 +88,35 @@ internal sealed class QuicServerConnection : IAsyncDisposable
         NegotiatedApplicationProtocol = SslApplicationProtocol.Http3;
     }
 
+    internal QuicServerConnection(
+        ProxyServer proxyServer,
+        ManagedQuicConnection connection,
+        string hostName,
+        int port,
+        IExternalProxy? upStreamProxy,
+        IPEndPoint? upStreamEndPoint,
+        string cacheKey)
+    {
+        _managed = connection;
+        LastAccess = DateTime.UtcNow;
+        ProxyServer = proxyServer;
+        ProxyServer.UpdateServerConnectionCount(true);
+        ProxyServer.UpdateHttp3ServerConnectionCount(true);
+        HostName = hostName;
+        Port = port;
+        UpStreamProxy = upStreamProxy;
+        UpStreamEndPoint = upStreamEndPoint;
+        CacheKey = cacheKey;
+        NegotiatedApplicationProtocol = SslApplicationProtocol.Http3;
+    }
+
     public long Id { get; } = ConnectionId.Next();
 
     private ProxyServer ProxyServer { get; }
 
     /// <summary>
-    ///     Underlying MsQuic connection. <see langword="null" /> only for
-    ///     <see cref="CreateDetachedForTests" /> instances used by pool unit tests.
+    ///     Underlying MsQuic connection. <see langword="null" /> for a detached test double and for a
+    ///     connection that holds <see cref="ManagedQuicConnection"/> instead.
     /// </summary>
     internal QuicConnection? Connection { get; }
 
@@ -126,6 +151,18 @@ internal sealed class QuicServerConnection : IAsyncDisposable
     {
         get
         {
+            if (_managed is not null)
+            {
+                try
+                {
+                    return _managed.RemoteEndPoint;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return null;
+                }
+            }
+
             if (Connection is null) return null;
             try
             {
@@ -147,13 +184,72 @@ internal sealed class QuicServerConnection : IAsyncDisposable
     /// <summary>
     ///     Opens a new bidirectional HTTP/3 request stream on this QUIC connection.
     /// </summary>
-    internal System.Threading.Tasks.ValueTask<QuicStream> OpenRequestStreamAsync(
+    internal async System.Threading.Tasks.ValueTask<Http3QuicStream> OpenRequestStreamAsync(
         System.Threading.CancellationToken cancellationToken)
     {
-        if (Connection is null)
-            throw new InvalidOperationException("Detached QuicServerConnection cannot open streams.");
         LastAccess = DateTime.UtcNow;
-        return Connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);
+        try
+        {
+            if (_managed is not null)
+            {
+                ManagedQuicStream stream = await _managed.OpenOutboundStreamAsync(
+                    QuicStreamType.Bidirectional, cancellationToken).ConfigureAwait(false);
+                return Http3QuicStream.Rent(stream);
+            }
+
+            if (Connection is null)
+                throw new InvalidOperationException("Detached QuicServerConnection cannot open streams.");
+            QuicStream streamPlatform = await Connection.OpenOutboundStreamAsync(
+                QuicStreamType.Bidirectional, cancellationToken).ConfigureAwait(false);
+            return new Http3QuicStream(streamPlatform);
+        }
+        catch (QuicException ex) when (IsPeerStreamCreditFailure(ex))
+        {
+            NotePeerStreamCreditExhausted();
+            throw;
+        }
+    }
+
+    /// <summary>
+    ///     Test hook. When set, <see cref="ApproachesPeerStreamLimit" /> follows this remaining
+    ///     bidirectional credit instead of the live connection.
+    /// </summary>
+    internal int? TestPeerBidiCreditRemaining { get; set; }
+
+    /// <summary>
+    ///     The peer cannot grant another bidirectional stream, or this connection was told that
+    ///     <see cref="OpenRequestStreamAsync" /> failed for that reason.
+    /// </summary>
+    internal bool ApproachesPeerStreamLimit
+    {
+        get
+        {
+            if (TestPeerBidiCreditRemaining is int test)
+                return test <= 1;
+
+            if (_managed is not null)
+            {
+                var remaining = _managed.ClientBidirectionalCreditRemaining();
+                if (remaining is > 1)
+                {
+                    Volatile.Write(ref _creditExhausted, 0);
+                    return false;
+                }
+
+                if (remaining is <= 1)
+                    return true;
+            }
+
+            return Volatile.Read(ref _creditExhausted) != 0;
+        }
+    }
+
+    internal void NotePeerStreamCreditExhausted() => Volatile.Write(ref _creditExhausted, 1);
+
+    internal static bool IsPeerStreamCreditFailure(Exception exception)
+    {
+        return exception is QuicException quic
+               && quic.Message.Contains("stream limit", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -178,8 +274,11 @@ internal sealed class QuicServerConnection : IAsyncDisposable
     /// </summary>
     internal async Task StartHttp3ClientSessionAsync(CancellationToken cancellationToken)
     {
-        if (Connection is null || _http3ClientSession != null) return;
-        _http3ClientSession = new Http3OriginClientSession(Connection, ProxyServer);
+        if (_http3ClientSession != null || (_managed is null && Connection is null)) return;
+        IHttp3QuicConnection transport = _managed is not null
+            ? new ManagedHttp3Connection(_managed)
+            : new PlatformHttp3Connection(Connection!);
+        _http3ClientSession = new Http3OriginClientSession(transport, ProxyServer);
         await _http3ClientSession.StartAsync(cancellationToken);
     }
 
@@ -235,10 +334,26 @@ internal sealed class QuicServerConnection : IAsyncDisposable
             try { await _http3ClientSession.DisposeAsync(); } catch { /* best effort */ }
             _http3ClientSession = null;
         }
+        if (_managed is not null)
+        {
+            try
+            {
+                await _managed.CloseAsync((long)Titanium.Http3.Http3ErrorCode.NoError).AsTask()
+                    .WaitAsync(TimeSpan.FromSeconds(2));
+            }
+            catch { /* best effort */ }
+            finally
+            {
+                await _managed.DisposeAsync();
+            }
+
+            return;
+        }
+
         if (Connection is null) return;
         try
         {
-            await Connection.CloseAsync((long)Http3.Http3ErrorCode.NoError).AsTask()
+            await Connection.CloseAsync((long)Titanium.Http3.Http3ErrorCode.NoError).AsTask()
                 .WaitAsync(TimeSpan.FromSeconds(2));
         }
         catch { /* best effort */ }

@@ -1,9 +1,10 @@
 ## Fork 同步记录 · 2026-12-22
 
-当前代码基于下列稳定版本。
+当前代码已跟进上游 `develop` 分支，稳定版节点保留供回溯。
 
 - 同步前的 Fork 提交为 [`9e71608d204e5b67085656dd6b355813929801e4`](https://github.com/justcoding121/titanium-web-proxy/commit/9e71608d204e5b67085656dd6b355813929801e4)。
 - 稳定版采用 [GitHub Release v8.0.12](https://github.com/justcoding121/titanium-web-proxy/releases/tag/v8.0.12)，对应提交为 [`54d95bdeae34e26ae55a43ee146e6d8faad26abd`](https://github.com/justcoding121/titanium-web-proxy/commit/54d95bdeae34e26ae55a43ee146e6d8faad26abd)。
+- 本次同步的上游提交为 [`bb0da7c652e9e3a3cefec72bdf6281833e3216c0`](https://github.com/justcoding121/titanium-web-proxy/commit/bb0da7c652e9e3a3cefec72bdf6281833e3216c0)。除本段记录外，文件内容与该提交一致。
 
 ---
 
@@ -81,6 +82,7 @@ Requires .NET 10 or later for the library. CLI and Inspector downloads are self-
 - **Visual MITM traffic debugger** (Titanium Inspector) — Session grid, inspectors, AutoResponder, breakpoints, HAR export. [Download Inspector](https://titaniumproxy.com/download#stable-inspector) · [Inspector](https://titaniumproxy.com/docs/inspector)
 - **Benchmarked speed at scale** — Practical reverse RPS versus peers on the same harness. [Performance](#performance) · [Site charts](https://titaniumproxy.com/docs/performance)
 - **Optional control-plane add-ons** (`Titanium.Plus`) — xDS, GeoIP, caching, rate limiting, health probes, dashboard. `titanium update --plus` · [Plus](https://titaniumproxy.com/docs/plus)
+- **Managed TLS and QUIC** — Experimental libraries in this tree. The proxy, the CLI, and the charts leave them off. Inspector stays on the platform stack. [Managed TLS and QUIC](https://github.com/justcoding121/titanium-web-proxy/wiki/Managed-TLS-and-QUIC)
 
 ## Run the CLI
 
@@ -118,15 +120,15 @@ Full catalog: [Features](https://titaniumproxy.com/docs/features). What is suppo
 
 ## Performance
 
-Tiny keep-alive GET (~56 B) on common reverse wires, plus WebSocket and unary gRPC:
+Protocol benchmark: tiny keep-alive GET (~56 B) on six reverse wires, plus WebSocket and unary gRPC:
 
-![Practical reverse proxy throughput on Linux (tiny requests)](wiki/images/rps-practical-linux.png)
+![Benchmark reverse proxy throughput on Linux](wiki/images/rps-benchmark-linux.png)
 
-Heavier reverse load (64 KB GET/POST on typical wires):
+Practical load: the 64 KB / 256 KB GET and POST shapes behind a typical reverse proxy:
 
-![Practical reverse proxy throughput on Linux (64 KB)](wiki/images/rps-practical-heavier-linux.png)
+![Practical reverse proxy throughput on Linux](wiki/images/rps-practical-linux.png)
 
-**RPS** is requests per second (gRPC bars are **RPC/s**). **50,027** requests per second on Linux for a tiny keep-alive GET (~56 B), HTTP/1 with TLS in and plain HTTP/1 out (4 vCPU / 16 GiB, median of 3, sustain at concurrency 64), on the same harness as peer proxies. Named comparison: [Performance](https://github.com/justcoding121/titanium-web-proxy/wiki/Performance).
+RPS is requests per second (gRPC bars are RPC/s), on the same harness as peer proxies. Named comparison: [Performance](https://github.com/justcoding121/titanium-web-proxy/wiki/Performance).
 
 ## Installation
 

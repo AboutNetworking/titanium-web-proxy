@@ -75,6 +75,37 @@ Engine knobs live under `server:` ([reference](#server-reference)). Plus feature
 
 On a `udp` listener `idleTimeoutSeconds` is how long a session may go without a datagram in either direction (1 to 86400, default `30`).
 
+### SOCKS listeners
+
+A `type: socks` listener speaks SOCKS4, SOCKS4a, and SOCKS5. Two optional blocks tune it; both are ignored on other listener types.
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `auth.users` | list | `username:password` pairs accepted through RFC 1929. Use `auth.usersFile` for a mounted secret |
+| `auth.usersFile` | string? | One `username:password` per line, read at startup. `#` starts a comment |
+| `auth.gssapi` | bool | Offer RFC 1961 GSS-API (`0x01`) so a client authenticates with its platform Negotiate/Kerberos credential |
+| `auth.gssapiPackage` | string? | Package the GSS-API acceptor offers. Null keeps `server.proxyAuth.negotiatePackage`, then `Negotiate` |
+| `socks.handshakeTimeoutSeconds` | int? | Time a client has for the greeting, authentication, and request. Default `30` |
+| `socks.bindTimeoutSeconds` | int? | Time a `BIND` waits for its inbound peer. Default `60` |
+| `socks.bindRequiresExpectedAddress` | bool | Only accept the `BIND` peer the client named. Default `false` |
+| `socks.verifyConnectBeforeReply` | bool | Connect the target before granting, so an unreachable target answers `REP=0x05`/`0x04` instead of a tunnel that closes. Default `false` |
+
+```yaml twp-fragment
+listeners:
+  - host: "0.0.0.0"
+    port: 1080
+    type: socks
+    decryptSsl: false
+    auth:
+      usersFile: "secrets/socks-users.txt"
+      gssapi: true
+    socks:
+      handshakeTimeoutSeconds: 15
+      verifyConnectBeforeReply: true
+```
+
+A listener is never silent about a failed request: SOCKS4 answers `CD=91` when a request is rejected, unsupported, or cannot be satisfied, and SOCKS5 answers `0x01`/`0x03`/`0x04`/`0x05`/`0x06`/`0x07`/`0x08` for the matching failure (general, network unreachable, host unreachable, refused, TTL expired, command unsupported, address type unsupported). GSS-API declines message protection, which RFC 1961 §4 allows a server to do.
+
 ### TCP passthrough with SNI
 
 A passthrough listener copies bytes between the client and an upstream and never decrypts them. With `sniRoutes`, it first reads the client's TLS ClientHello, takes the server name from it, and sends the connection to a cluster. The ClientHello bytes are forwarded unchanged, so the origin completes the handshake and presents its own certificate.
@@ -697,6 +728,13 @@ server:
   profile: Balanced   # Balanced | LegacyCompatible | PublicFacing. PublicFacing sets streams to 256, idle 60s, request 120s.
   enableHttp2: true
   enableHttp3: null
+  managedStack: null        # umbrella for the managed TLS and QUIC stacks. Null keeps the library default (on).
+  managedTls: null          # overrides managedStack for TLS. Null inherits the umbrella, then the default.
+  managedQuic: null         # overrides managedStack for QUIC. Null inherits the umbrella, then the default.
+  managedStackFipsOverride: null # allows the managed stacks while FIPS mode is on. The fingerprint will not match.
+  linuxTransport: Auto        # Auto | Epoll | IoUring | NetworkStream. Other operating systems keep the socket stream.
+  ioUringShards: null          # 1..16. Null keeps 4, or TITANIUM_IO_URING_SHARDS when that value is in range.
+  ioUringBuffers: null         # 8..4096. Null keeps 256, or TITANIUM_IO_URING_BUFFERS when that value is in range.
   enableRfc8441: false
   enableConnectTcp: false   # explicit listeners only; reverse uses listeners[].acceptConnectTcp
   enableWebTransport: false # explicit listeners only; reverse uses listeners[].acceptWebTransport
@@ -731,6 +769,8 @@ server:
     maxConcurrentHttp11HttpsOriginCreates: null
     maxConcurrentClientConnections: null
     noDelay: true
+    clientNoDelay: null
+    originNoDelay: null
     enableTcpKeepAlive: true
     tcpTimeWaitSeconds: 0
     listenerBackLog: 1024
@@ -750,7 +790,8 @@ server:
     maxOpenHeaderBlockDurationSeconds: 10
     connectionPoolingEnabled: true
     maxCachedConnectionsPerHost: 128
-    maxOriginHttp2ConnectionsPerAuthority: 1
+    maxOriginHttp2ConnectionsPerAuthority: 4
+    maxOriginQuicConnectionsPerAuthority: 4
     maxCertificateCacheEntries: 1024
     maxCertificateDiskCacheEntries: null
     maxBufferedBodyBytes: 4194304
@@ -834,7 +875,9 @@ server:
   reloadListeners: false       # true reconciles listeners on reload; xDS forces on
 ```
 
-Listener-level `enableHttp2: false` still forces HTTP/2 off after `server.enableHttp2`. Listener-level `enableHttp3: false` (or `server.enableHttp3: false`) disables HTTP/3.
+Listener-level `enableHttp2: false` still forces HTTP/2 off after `server.enableHttp2`. Listener-level `enableHttp3: false` (or `server.enableHttp3: false`) disables HTTP/3. `managedStack` sets both managed stacks. `managedTls` and `managedQuic` override it per protocol. Omit all three and the library default stays on. `titanium run --managed-stack` and `TITANIUM_MANAGED_STACK` (`1`, `true`, `0`, or `false`) override the file. The flag wins over the variable, and `0` or `false` forces the platform stacks. `clusters[].httpClient.fingerprint: chrome` asks for a browser ClientHello. That needs the managed TLS stack. The proxy reports an error when that flag is off, and it refuses the handshake while the managed ClientHello is still the built-in one. While FIPS mode is on, `Start` falls back to the platform stacks unless `managedStackFipsOverride` is true or `TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1`. A config file that sets `managedStack`, `managedTls`, or `managedQuic` to true under FIPS without that override is still rejected when the file is validated. With the override the handshake uses FIPS-approved algorithms, so a browser fingerprint will not match, and the stack is not a FIPS-validated module.
+
+`linuxTransport` chooses the Linux socket transport for that proxy. `Auto` uses io_uring when `TITANIUM_IO_URING=1` and the kernel accepts it, the socket stream when `TITANIUM_LINUX_EPOLL=0`, and epoll otherwise. `IoUring` tries io_uring and uses epoll, then the socket stream, if the kernel refuses it. `titanium run --linux-transport` overrides the file. `ioUringShards` is 1 through 16 and `ioUringBuffers` is 8 through 4096. Leave them null to keep 4 and 256, or the matching `TITANIUM_IO_URING_SHARDS` and `TITANIUM_IO_URING_BUFFERS` values when those are in range. The settings freeze once the proxy has started. Other operating systems keep the socket stream.
 
 HTTP interception is not a YAML knob: the CLI turns it on automatically when the config needs the session path (transforms, static files, ACME, access logs, response compression, request decompression, or gRPC-JSON). Request timing capture is not a YAML knob either: it is enabled automatically when any cluster uses `LeastTime` (and when access logs are enabled).
 

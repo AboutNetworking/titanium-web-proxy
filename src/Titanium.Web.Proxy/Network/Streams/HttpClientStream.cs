@@ -1,5 +1,6 @@
-﻿using System;
+using System;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.Http;
@@ -27,6 +28,18 @@ internal sealed class HttpClientStream : HttpStream
     /// <returns>The Task.</returns>
     internal ValueTask WriteResponseAsync(Response response, CancellationToken cancellationToken = default)
     {
+        return WriteResponseAsync(response, deferHeadersForBody: false, cancellationToken);
+    }
+
+    /// <summary>
+    ///     Writes the response. With <paramref name="deferHeadersForBody" /> and a body that is not in memory, the
+    ///     header block is held and leaves in the same write as the first body bytes the caller copies next (the
+    ///     caller must copy at once and only when body bytes are already buffered, see
+    ///     <see cref="HttpStream.TryDeferHeaders" />).
+    /// </summary>
+    internal ValueTask WriteResponseAsync(Response response, bool deferHeadersForBody,
+        CancellationToken cancellationToken)
+    {
         var headerBuilder = HeaderBuilder.Rent();
         try
         {
@@ -42,7 +55,7 @@ internal sealed class HttpClientStream : HttpStream
                 response.Headers.RemoveHeader(KnownHeaders.TransferEncoding);
             }
 
-            var writeVt = WriteAsync(response, headerBuilder, cancellationToken);
+            var writeVt = WriteAsync(response, headerBuilder, deferHeadersForBody, cancellationToken);
             if (writeVt.IsCompletedSuccessfully)
             {
                 HeaderBuilder.Return(headerBuilder);
@@ -91,6 +104,7 @@ internal sealed class HttpClientStream : HttpStream
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private static async ValueTask AwaitWireBodyWriteAsync(ValueTask writeVt, HeaderBuilder headerBuilder,
         Response response)
     {
@@ -106,6 +120,7 @@ internal sealed class HttpClientStream : HttpStream
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private static async ValueTask AwaitAndReturnHeaderBuilder(ValueTask writeVt, HeaderBuilder headerBuilder)
     {
         try
@@ -132,6 +147,7 @@ internal sealed class HttpClientStream : HttpStream
         return ReadRequestLineSlow(resultVt, cancellationToken);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<RequestStatusInfo> ReadRequestLineSlow(
         ValueTask<(RequestStatusInfo Status, bool Cancelled)> resultVt, CancellationToken cancellationToken)
     {
@@ -160,6 +176,7 @@ internal sealed class HttpClientStream : HttpStream
         return ReadRequestLineFillAsync(cancellationToken);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<(RequestStatusInfo Status, bool Cancelled)> ReadRequestLineFillAsync(
         CancellationToken cancellationToken)
     {

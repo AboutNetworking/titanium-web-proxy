@@ -18,7 +18,7 @@ export interface LinuxDownloads {
 </script>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, useId, watch } from 'vue'
 
 /**
  * Linux package chooser.
@@ -36,13 +36,32 @@ const props = defineProps<{
   downloads: LinuxDownloads
   /** Detected arch, or 'unknown' when the browser gave no hint. */
   arch: 'x64' | 'arm64' | 'unknown'
+  /**
+   * Format to preselect. `.deb` by default; `.rpm` when the browser reported an
+   * RPM-family distro, which is the package that actually installs there.
+   */
+  detectedFormat?: LinuxFormat
   version: string | null
 }>()
 
 const open = ref(false)
 const dialogEl = ref<HTMLDialogElement | null>(null)
+// The home page renders two choosers. Radios are grouped by name across the
+// whole document, so each instance needs its own group.
+const group = useId()
 
-const format = ref<LinuxFormat>('deb')
+const format = ref<LinuxFormat>(props.detectedFormat ?? 'deb')
+
+// Follow detection until the visitor picks a format themselves, so a late
+// client hint or distro token still lands without fighting a manual choice.
+const formatTouched = ref(false)
+watch(
+  () => props.detectedFormat,
+  (next) => {
+    if (formatTouched.value || !next) return
+    format.value = next
+  },
+)
 
 // Arch is held locally so the user can override detection.
 const arch = ref<LinuxArch>(props.arch === 'arm64' ? 'linux-arm64' : 'linux-x64')
@@ -94,6 +113,11 @@ const archLabel = computed(
   () => arches.find((x) => x.id === arch.value)?.label ?? arch.value,
 )
 
+function chooseFormat(next: LinuxFormat) {
+  formatTouched.value = true
+  format.value = next
+}
+
 function chooseArch(next: LinuxArch) {
   archTouched.value = true
   arch.value = next
@@ -142,10 +166,10 @@ function onClose() {
         <label v-for="f in formats" :key="f.id" class="linux-picker__option">
           <input
             type="radio"
-            name="linux-format"
+            :name="'linux-format-' + group"
             :value="f.id"
             :checked="format === f.id"
-            @change="format = f.id"
+            @change="chooseFormat(f.id)"
           />
           <span class="linux-picker__label">{{ f.label }}</span>
           <span class="linux-picker__hint">{{ f.hint }}</span>
@@ -157,7 +181,7 @@ function onClose() {
         <label v-for="a in arches" :key="a.id" class="linux-picker__option linux-picker__option--inline">
           <input
             type="radio"
-            name="linux-arch"
+            :name="'linux-arch-' + group"
             :value="a.id"
             :checked="arch === a.id"
             @change="chooseArch(a.id)"

@@ -149,7 +149,9 @@ public class TwpConfigValidatorCoverageTests
         Assert.IsTrue(errors.Contains("altSvc.port", StringComparison.Ordinal), errors);
         Assert.IsTrue(errors.Contains("altSvc.maxAgeSeconds", StringComparison.Ordinal), errors);
         var warnings = string.Join('\n', TwpConfigValidator.CollectWarnings(config));
-        Assert.IsTrue(warnings.Contains("HTTP/3 is off", StringComparison.Ordinal), warnings);
+        Assert.IsTrue(
+            warnings.Contains("altSvc is enabled without enableHttp3 or altSvc.port", StringComparison.Ordinal),
+            warnings);
     }
 
     [TestMethod]
@@ -275,5 +277,23 @@ public class TwpConfigValidatorCoverageTests
     public void Validate_NullServer_AndEmptyCollections_AreOk()
     {
         Assert.AreEqual(0, TwpConfigValidator.Validate(new TwpConfig()).Count);
+    }
+
+    [TestMethod]
+    public void Validate_LinuxTransport_AcceptsNamesAndRejectsTheCountsOutsideRange()
+    {
+        var good = TwpConfigValidator.Validate(new TwpConfig
+        {
+            Server = new ServerConfig { LinuxTransport = "ioUring", IoUringShards = 16, IoUringBuffers = 8 },
+        });
+        Assert.AreEqual(0, good.Count, string.Join('\n', good));
+
+        var bad = string.Join('\n', TwpConfigValidator.Validate(new TwpConfig
+        {
+            Server = new ServerConfig { LinuxTransport = "udp", IoUringShards = 0, IoUringBuffers = 4097 },
+        }));
+        Assert.IsTrue(bad.Contains("linuxTransport", StringComparison.Ordinal), bad);
+        Assert.IsTrue(bad.Contains("ioUringShards", StringComparison.Ordinal), bad);
+        Assert.IsTrue(bad.Contains("ioUringBuffers", StringComparison.Ordinal), bad);
     }
 }

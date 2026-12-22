@@ -9,6 +9,7 @@ public static class CustomSettingsReport
     public const string Upstream = "custom.upstream";
     public const string Http2Off = "custom.http2Off";
     public const string Http3Off = "custom.http3Off";
+    public const string ExplicitHttp3On = "custom.explicitHttp3";
     public const string ReuseOff = "custom.reuseOff";
 
     public readonly record struct Deviation(string TextKey, string? Suffix);
@@ -16,7 +17,7 @@ public static class CustomSettingsReport
     public static IReadOnlyList<Deviation> ListDeviations(InspectorSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
-        var items = new List<Deviation>(5);
+        var items = new List<Deviation>(6);
         if (settings.UpstreamProxyEnabled)
         {
             items.Add(new Deviation(Upstream, InspectorNetworkSettings.FormatUpstreamUri(settings)));
@@ -27,6 +28,9 @@ public static class CustomSettingsReport
 
         if (!settings.EnableHttp3)
             items.Add(new Deviation(Http3Off, null));
+
+        if (settings.EnableExplicitHttp3)
+            items.Add(new Deviation(ExplicitHttp3On, null));
 
         var preset = settings.OutboundTlsPreset;
         if (string.Equals(preset, InspectorNetworkSettings.Tls12, StringComparison.OrdinalIgnoreCase))
@@ -54,6 +58,7 @@ public static class CustomSettingsReport
         settings.UpstreamProxyPort = InspectorNetworkSettings.DefaultUpstreamPort;
         settings.EnableHttp2 = true;
         settings.EnableHttp3 = true;
+        settings.EnableExplicitHttp3 = false;
         settings.OutboundTlsPreset = InspectorNetworkSettings.TlsDefault;
         settings.ReuseServerConnections = true;
         settings.WinAuthHosts = string.Empty;

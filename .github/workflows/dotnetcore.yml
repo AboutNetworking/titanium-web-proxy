@@ -310,6 +310,12 @@ jobs:
       run: dotnet restore src/Titanium.Web.Proxy.sln --warnaserror -p:NuGetAudit=true -p:NuGetAuditLevel=high
     - name: Build
       run: dotnet build src/Titanium.Web.Proxy.sln --configuration Release --no-restore --warnaserror
+    # The harness's own decisions (origin TLS version, resumption per arm, window CPU delta, lossy
+    # teardown) are cheap to assert here and expensive to discover later as a published table reading
+    # 0 RPS / 100% errors. The socket case skips on Windows; Linux and macOS legs run it via
+    # rps-saturation.yml.
+    - name: Probe self-test
+      run: dotnet tools/RpsLoadProbe/bin/Release/net10.0/RpsLoadProbe.dll --self-test
 
   # UnitTests alone, then xDS, then the light independent assemblies.
   unit:
@@ -360,6 +366,11 @@ jobs:
         $projects = @(
           'tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj',
           'tests/Titanium.Xds.Tests/Titanium.Xds.Tests.csproj',
+          'tests/Titanium.Tls.Tests/Titanium.Tls.Tests.csproj',
+          'tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj',
+          'tests/Titanium.Http3.Tests/Titanium.Http3.Tests.csproj',
+          'tests/Titanium.Net.Compatibility.Tests/Titanium.Net.Compatibility.Tests.csproj',
+          'tests/Titanium.Net.Http.Tests/Titanium.Net.Http.Tests.csproj',
           'tests/Titanium.Web.Proxy.Configuration.Tests/Titanium.Web.Proxy.Configuration.Tests.csproj',
           'tests/Titanium.Manager.Tests/Titanium.Manager.Tests.csproj',
           'tests/Titanium.Web.Proxy.Scripting.Tests/Titanium.Web.Proxy.Scripting.Tests.csproj',
@@ -433,6 +444,17 @@ jobs:
         # --blame-hang: ADS fake-server suites have timed out at 30s once (#1301);
         # dump the hung test instead of a silent job timeout.
         dotnet test tests/Titanium.Xds.Tests/Titanium.Xds.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --blame-hang --blame-hang-timeout 2m --collect:"Code Coverage" --results-directory coverage/xds
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        dotnet test tests/Titanium.Tls.Tests/Titanium.Tls.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --blame-hang --blame-hang-timeout 2m --collect:"Code Coverage" --results-directory coverage/tls --filter "TestCategory!=Slow&TestCategory!=Perf"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        dotnet test tests/Titanium.Quic.Tests/Titanium.Quic.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --blame-hang --blame-hang-timeout 2m --collect:"Code Coverage" --results-directory coverage/quic --filter "TestCategory!=Slow&TestCategory!=Perf"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        dotnet test tests/Titanium.Http3.Tests/Titanium.Http3.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --blame-hang --blame-hang-timeout 2m --collect:"Code Coverage" --results-directory coverage/http3 --filter "TestCategory!=Slow&TestCategory!=Perf"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        dotnet test tests/Titanium.Net.Compatibility.Tests/Titanium.Net.Compatibility.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --blame-hang --blame-hang-timeout 2m --collect:"Code Coverage" --results-directory coverage/compat
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        dotnet test tests/Titanium.Net.Http.Tests/Titanium.Net.Http.Tests.csproj --configuration Release --no-build --no-restore --settings $settings --blame-hang --blame-hang-timeout 2m --collect:"Code Coverage" --results-directory coverage/nethttp
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         $unitJobs = @(
@@ -683,8 +705,18 @@ jobs:
 
   # Merge shard coverage, finish Sonar (same workspace path the begin step recorded), then publish docs.
   coverage:
-    needs: [changes, sonar-build, unit, heavy-suites, integration]
-    if: needs.changes.outputs.code == 'true' && needs.sonar-build.result == 'success' && needs.unit.result == 'success' && needs.heavy-suites.result == 'success' && needs.integration.result == 'success'
+    needs: [changes, sonar-build, unit, heavy-suites, integration, managed-stack, ui-portable]
+    # always() is required: an if that only compares needs.*.result does not override the
+    # default success() check, so the managed-stack failure arm never ran and a cancelled
+    # dependency could still schedule the merge. Coverage still waits for the code jobs
+    # that produce the artifacts, and it runs when managed-stack succeeded or failed.
+    # ui-portable is required because it uploads coverage-ui-portable-macos-inline. Without
+    # waiting for it this job downloaded coverage-* before that artifact existed, so the
+    # merge silently omitted every Darwin-only line and the diff gate scored them as
+    # uncovered. When the macOS leg fails there is no Darwin coverage to merge, so this job
+    # reports that honestly by not running instead of publishing a percentage that measures
+    # half the change.
+    if: always() && !cancelled() && needs.changes.outputs.code == 'true' && needs.sonar-build.result == 'success' && needs.unit.result == 'success' && needs.heavy-suites.result == 'success' && needs.integration.result == 'success' && needs.ui-portable.result == 'success' && (needs.managed-stack.result == 'success' || needs.managed-stack.result == 'failure')
     runs-on: windows-latest
     # DocFX publish and Sonar end usually finish under 10 minutes; keep headroom for artifact download.
     timeout-minutes: 30
@@ -762,6 +794,17 @@ jobs:
           Write-Error "coverage.xml from dotnet-coverage merge is not well formed: $($_.Exception.Message)"
           exit 1
         }
+        # dotnet-coverage merge repeats <source_file id="1"> inside a module. ReportGenerator 5.6.3
+        # inserts those ids into a dictionary (DynamicCodeCoverageReportPreprocessor) and throws
+        # "An item with the same key has already been added. Key: 1". The dynamic-coverage parser
+        # already keeps the first path for an id. This is not a Cobertura <line number> clash.
+        powershell -NoProfile -ExecutionPolicy Bypass -File tools/test-hygiene/Repair-DynamicCoverageXml.ps1 -CoverageXml coverage/coverage.xml
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        # Linux and macOS shards keep absolute paths from those runners. SonarCloud analyzes this
+        # Windows checkout and drops coverage whose path is not in the tree, so new-code coverage
+        # reported ~78% while the diff gate (which matches on the repo-relative suffix) saw ~90%.
+        powershell -NoProfile -ExecutionPolicy Bypass -File tools/test-hygiene/Normalize-CoverageXmlPaths.ps1 -CoverageXml coverage/coverage.xml
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         # Assert-DiffCoverage diffs origin/<base>...HEAD, which is a three-dot diff and therefore needs a
         # merge base. A --depth=1 fetch leaves none on a branch that has diverged, and git then fails with
         # "no merge base" - the gate reads that as "every changed line is uncovered" and fails the PR even
@@ -1050,6 +1093,30 @@ jobs:
         # tests that execute the Linux-only Inspector code; the Windows-only coverage jobs
         # cannot measure it, which is why SonarCloud scored those new lines at 0%.
         dotnet test tests/Titanium.Inspector.Tests/Titanium.Inspector.Tests.csproj --configuration Release --no-restore --collect:"Code Coverage" --results-directory coverage/linux-extra --filter "FullyQualifiedName~LinuxUninstall|FullyQualifiedName~InspectorPaths|FullyQualifiedName~SessionCacheLocation|FullyQualifiedName~LinuxLauncher|FullyQualifiedName~LinuxSessionProbe|FullyQualifiedName~LinuxAppRelocation|FullyQualifiedName~LinuxAppImage|FullyQualifiedName~PackageUninstall|FullyQualifiedName~DesktopUninstall|FullyQualifiedName~MacDockCleanup"
+    # Inline HTTP/1 reactor coverage from Linux. The reactor only starts on Linux (SO_REUSEPORT shards over epoll),
+    # so the Windows unit jobs report these paths at 0% and the changed-line gate would fail on code it cannot
+    # reach. Collecting here keeps the gate honest instead of lowering it.
+    - name: Inline H1 reactor tests with coverage
+      if: runner.os == 'Linux'
+      run: |
+        # The class is named with its namespace prefix so this matches only the Linux suite: a bare
+        # `~H1InlineReactorTests` also matches `MacH1InlineReactorTests`, which would run Darwin-only tests on Linux.
+        dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --no-build --no-restore --collect:"Code Coverage" --results-directory coverage/linux-inline --filter "FullyQualifiedName~UnitTests.H1InlineReactorTests|FullyQualifiedName~UnitTests.H1InlineOriginTlsCoverageTests|FullyQualifiedName~UnitTests.H1InlineConnectionTlsTests"
+    # The kqueue backend only runs on Darwin, and coverage is collected on Windows, so the Darwin shard, interop,
+    # and endpoint lines would read 0% and sink the changed-line gate. This leg measures them for real: the shared
+    # inline suite runs here too, against the kqueue shard instead of the epoll one.
+    - name: Inline H1 reactor tests with coverage (macOS)
+      if: runner.os == 'macOS'
+      run: |
+        dotnet test tests/Titanium.Web.Proxy.UnitTests/Titanium.Web.Proxy.UnitTests.csproj --configuration Release --no-build --no-restore --collect:"Code Coverage" --results-directory coverage/macos-inline --filter "FullyQualifiedName~MacH1InlineReactorTests|FullyQualifiedName~H1InlineReactorTests|FullyQualifiedName~H1InlineOriginTlsCoverageTests|FullyQualifiedName~H1InlineConnectionTlsTests"
+    - name: Upload inline H1 coverage (macOS)
+      if: runner.os == 'macOS'
+      uses: actions/upload-artifact@v7
+      with:
+        name: coverage-ui-portable-macos-inline
+        path: coverage
+        if-no-files-found: error
+        retention-days: 1
     # Inspector unit coverage from Linux. The coverage job downloads every coverage-* artifact
     # and merges them, so this makes the Linux-only code measurable instead of reported at 0%.
     - name: Upload Inspector Linux coverage
@@ -1078,6 +1145,16 @@ jobs:
           **/test-results/**
           **/playwright-report/**
         if-no-files-found: ignore
+
+  # Managed TLS and QUIC suites, the OpenSSL oracle, and the advisory benchmark-regression job.
+  # The workflow is reusable (managed-stack.yml); this job is the dotnetcore.yml context for it.
+  managed-stack:
+    name: managed-stack
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    uses: ./.github/workflows/managed-stack.yml
+    permissions:
+      contents: read
 
   # One context for branch protection. Docs-only pull requests skip the code jobs;
   # a code change requires each of them to succeed.
@@ -1110,7 +1187,7 @@ jobs:
   merge-gate:
     name: merge-gate
     if: always()
-    needs: [changes, lint-workflows, sonar-build, lint-build, unit, heavy-suites, regression, integration, coverage, redis-fleet, ui-portable, cli-e2e]
+    needs: [changes, lint-workflows, sonar-build, lint-build, unit, heavy-suites, regression, integration, coverage, redis-fleet, ui-portable, cli-e2e, managed-stack]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1133,24 +1210,25 @@ jobs:
           REDIS: ${{ needs.redis-fleet.result }}
           UI: ${{ needs.ui-portable.result }}
           CLI: ${{ needs.cli-e2e.result }}
+          MANAGED: ${{ needs.managed-stack.result }}
         shell: bash
         run: |
           set -euo pipefail
-          echo "changes=$CHANGES lint-workflows=$LINT sonar-build=$SONAR_BUILD lint-build=$LINT_BUILD unit=$UNIT heavy-suites=$HEAVY regression=$REGRESSION integration=$INTEGRATION coverage=$COVERAGE redis-fleet=$REDIS ui-portable=$UI cli-e2e=$CLI code=$CODE infra=$INFRA skipped_by_evidence=$SKIPPED_BY_EVIDENCE"
+          echo "changes=$CHANGES lint-workflows=$LINT sonar-build=$SONAR_BUILD lint-build=$LINT_BUILD unit=$UNIT heavy-suites=$HEAVY regression=$REGRESSION integration=$INTEGRATION coverage=$COVERAGE redis-fleet=$REDIS ui-portable=$UI cli-e2e=$CLI managed-stack=$MANAGED code=$CODE infra=$INFRA skipped_by_evidence=$SKIPPED_BY_EVIDENCE"
           if [[ "$SKIPPED_BY_EVIDENCE" == "true" ]]; then
             echo "merge-gate passed (skipped by tree evidence)"
             exit 0
           fi
-          for result in "$CHANGES" "$LINT" "$SONAR_BUILD" "$LINT_BUILD" "$UNIT" "$HEAVY" "$REGRESSION" "$INTEGRATION" "$COVERAGE" "$REDIS" "$UI" "$CLI"; do
+          for result in "$CHANGES" "$LINT" "$SONAR_BUILD" "$LINT_BUILD" "$UNIT" "$HEAVY" "$REGRESSION" "$INTEGRATION" "$COVERAGE" "$REDIS" "$UI" "$CLI" "$MANAGED"; do
             if [[ "$result" == "failure" || "$result" == "cancelled" ]]; then
               echo "::error::a required job finished as $result"
               exit 1
             fi
           done
           if [[ "$CODE" == "true" ]]; then
-            for result in "$LINT" "$SONAR_BUILD" "$LINT_BUILD" "$UNIT" "$HEAVY" "$REGRESSION" "$INTEGRATION" "$COVERAGE" "$REDIS" "$UI" "$CLI"; do
+            for result in "$LINT" "$SONAR_BUILD" "$LINT_BUILD" "$UNIT" "$HEAVY" "$REGRESSION" "$INTEGRATION" "$COVERAGE" "$REDIS" "$UI" "$CLI" "$MANAGED"; do
               if [[ "$result" != "success" ]]; then
-                echo "::error::a code change needs success from lint-workflows, sonar-build, lint-build, unit, heavy-suites, regression, integration, coverage, redis-fleet, ui-portable, and cli-e2e (got $result)"
+                echo "::error::a code change needs success from lint-workflows, sonar-build, lint-build, unit, heavy-suites, regression, integration, coverage, redis-fleet, ui-portable, cli-e2e, and managed-stack (got $result)"
                 exit 1
               fi
             done

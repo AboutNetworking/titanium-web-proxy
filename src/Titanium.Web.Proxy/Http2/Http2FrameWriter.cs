@@ -20,33 +20,40 @@ namespace Titanium.Web.Proxy.Http2;
 /// </summary>
 internal sealed class Http2FrameWriter : IAsyncDisposable
 {
-    // Enough for HEADERS + a full 256 KiB known-CL body (sixteen 16 KiB DATA frames) in one
-    // SslStream write after flatten. Smaller budgets force several coalesce passes mid-body.
-    private const int CoalesceByteBudget = 288 * 1024;
+    // One TLS batch: four records seal into a single 64 KiB send. A larger flatten rents from
+    // the large-object heap on every body. Frames that do not fit stay for the next write.
+    private const int CoalesceByteBudget = 64 * 1024;
     private const int CoalesceMaxFrames = 64;
+
+    // A queued batch that already fills half the coalesce budget is one TLS record group on its own:
+    // copying it into a third rented buffer to append a small sibling writes more bytes than it saves
+    // and delays the head behind a 64 KiB memcpy. Such a head goes straight to the socket.
+    private const int DirectWriteBytes = CoalesceByteBudget / 2;
 
     // Watermark thresholds for Metrics (sparse samples on crossing only — not every enqueue).
     private const int WatermarkSoft = 64;
     private const int WatermarkWarn = 256;
     private const int WatermarkCritical = 1024;
 
-    private readonly Channel<ArraySegment<byte>> channel;
+    private readonly Channel<FrameItem> channel;
     private readonly System.IO.Stream output;
     private readonly SemaphoreSlim? writeLock;
     private readonly CancellationTokenSource cts = new();
     private readonly Task drainTask;
-    // SingleReader drain: reuse coalesce scratch (avoids new ArraySegment[64] under multiplex).
-    private readonly ArraySegment<byte>[] coalesceFrames = new ArraySegment<byte>[CoalesceMaxFrames];
+    // SingleReader drain: reuse coalesce scratch (avoids new FrameItem[64] under multiplex).
+    private readonly FrameItem[] coalesceItems = new FrameItem[CoalesceMaxFrames];
     private int disposed;
     private int pendingFrames;
+    private int _socketOwner;
     private int highWaterMark;
     private int watermarkTierCrossed; // bit0=soft, bit1=warn, bit2=critical (per writer lifetime)
+    private int rentReturns;
 
     public Http2FrameWriter(System.IO.Stream output, SemaphoreSlim? writeLock = null)
     {
         this.output = output;
         this.writeLock = writeLock;
-        channel = Channel.CreateUnbounded<ArraySegment<byte>>(new UnboundedChannelOptions
+        channel = Channel.CreateUnbounded<FrameItem>(new UnboundedChannelOptions
         {
             SingleReader = true,
             SingleWriter = false,
@@ -54,6 +61,10 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             // draining synchronously under that lock measured slower.
             AllowSynchronousContinuations = false
         });
+        // A cancelable token makes SingleConsumerUnboundedChannel allocate a WaitingReadAsyncOperation
+        // on every empty wake. Complete the writer once; the drain waits with CancellationToken.None
+        // and reuses the cached waiter. Dispose still cancels in-flight writes via cts.Token.
+        cts.Token.UnsafeRegister(static state => ((ChannelWriter<FrameItem>)state!).TryComplete(), channel.Writer);
         drainTask = Task.Run(() => DrainAsync(cts.Token), cts.Token);
     }
 
@@ -63,15 +74,56 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
     /// <summary>Peak pending depth observed on this writer.</summary>
     public int HighWaterMark => Volatile.Read(ref highWaterMark);
 
+    /// <summary>Rented buffers this writer returned to <see cref="ArrayPool{T}.Shared" /> (tests assert no leak).</summary>
+    internal int RentReturns => Volatile.Read(ref rentReturns);
+
     /// <summary>
     ///     Enqueues a rented buffer for write. Ownership transfers; the buffer is returned to
     ///     <see cref="ArrayPool{T}.Shared" /> after the write (or on writer fault/dispose).
     /// </summary>
-    public void EnqueueRented(byte[] rented, int length)
+    public void EnqueueRented(byte[] rented, int length) =>
+        EnqueueRented(rented, length, flushImmediately: false);
+
+    /// <summary>
+    ///     Enqueues a rented buffer for write. Ownership transfers; the buffer is returned to
+    ///     <see cref="ArrayPool{T}.Shared" /> after the write (or on writer fault/dispose).
+    ///     <paramref name="flushImmediately" /> skips the coalesce spin for a buffer that already
+    ///     holds a complete response.
+    /// </summary>
+    public void EnqueueRented(byte[] rented, int length, bool flushImmediately) =>
+        EnqueueRentedSlice(rented, 0, length, flushImmediately);
+
+    /// <summary>
+    ///     Notified once the batch carrying it has been written (or abandoned). Producers that hand a
+    ///     ping-pong buffer over with <see cref="EnqueueRentedSlice" /> use this to learn when the slot is
+    ///     reusable, with no per-batch task.
+    /// </summary>
+    internal interface IBatchWriteCompletion
+    {
+        void OnBatchWritten();
+    }
+
+    /// <summary>
+    ///     Enqueues an already-framed region starting at <paramref name="offset"/>. Producers that stamp a
+    ///     frame header in front of a payload they already own use this to hand the same buffer over with
+    ///     no payload copy; the whole array still returns to <see cref="ArrayPool{T}.Shared" /> once written.
+    ///     <para>
+    ///         <paramref name="completeBatch" /> marks a buffer that is already one complete TLS record group
+    ///         (the bulk body pump frames two TLS-aligned DATA frames per slot). The drain writes such a
+    ///         batch on its own instead of copying it into a third buffer to append a small sibling.
+    ///     </para>
+    ///     <para>
+    ///         <paramref name="completion" /> is signalled after the write and after the buffer returns to
+    ///         the pool. A batch with a completion is never coalesced, because appending it into another
+    ///         rent would leave its owner waiting for a write it does not own.
+    ///     </para>
+    /// </summary>
+    public void EnqueueRentedSlice(byte[] rented, int offset, int length, bool flushImmediately = false,
+        bool completeBatch = false, IBatchWriteCompletion? completion = null)
     {
         if (disposed != 0)
         {
-            ArrayPool<byte>.Shared.Return(rented);
+            AbandonBatch(rented, completion);
             return;
         }
 
@@ -83,12 +135,115 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
 
         ObserveWatermarkCrossing(depth);
 
-        if (!channel.Writer.TryWrite(new ArraySegment<byte>(rented, 0, length)))
+        if (!channel.Writer.TryWrite(new FrameItem(rented, offset, length, flushImmediately, completeBatch,
+                completion)))
         {
+            // The writer completed while this batch was being built (dispose raced the enqueue).
             Interlocked.Decrement(ref pendingFrames);
-            ArrayPool<byte>.Shared.Return(rented);
+            AbandonBatch(rented, completion);
         }
     }
+
+    /// <summary>
+    ///     Drops a batch that will never be written. A batch with a completion keeps its buffer — its owner
+    ///     refills that exact slot on the callback — and a plain rent goes back to the shared pool.
+    /// </summary>
+    private void AbandonBatch(byte[] rented, IBatchWriteCompletion? completion)
+    {
+        if (completion == null)
+            ReturnRent(rented);
+        completion?.OnBatchWritten();
+    }
+
+    private void ReturnRent(byte[] rented)
+    {
+        ArrayPool<byte>.Shared.Return(rented);
+        Interlocked.Increment(ref rentReturns);
+    }
+
+    /// <summary>
+    ///     Copies two already-framed spans into one rented buffer and enqueues that buffer once,
+    ///     so HEADERS and DATA cannot race each other onto the socket.
+    /// </summary>
+    public void EnqueueCopiedPair(ReadOnlySpan<byte> first, ReadOnlySpan<byte> second, bool flushImmediately = false)
+    {
+        var length = first.Length + second.Length;
+        var rented = ArrayPool<byte>.Shared.Rent(Math.Max(length, 1));
+        first.CopyTo(rented);
+        second.CopyTo(rented.AsSpan(first.Length));
+        EnqueueRented(rented, length, flushImmediately);
+    }
+
+    /// <summary>
+    /// Writes an already-framed batch straight to the socket when the drain is idle.
+    /// A busy writer copies the batch onto the channel so frame order stays the enqueue order.
+    /// Callers must not hold this writer's socket lock.
+    /// <para>
+    ///     Hot paths hand an owned rent over with <see cref="EnqueueRentedSlice" /> (and, for the bulk
+    ///     body pump, a <see cref="IBatchWriteCompletion" />) instead, so a busy drain never pays this
+    ///     extra rent and memcpy. This overload remains for callers whose batch is a scratch span.
+    /// </para>
+    /// </summary>
+    internal async ValueTask SubmitAsync(ReadOnlyMemory<byte> framed, bool flush, CancellationToken cancellationToken)
+    {
+        if (framed.Length == 0)
+            return;
+
+        if (TryOwnSocket())
+        {
+            try
+            {
+                await WriteLockedAsync(framed, cancellationToken).ConfigureAwait(false);
+                if (flush)
+                    await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            finally
+            {
+                ReleaseSocket();
+            }
+        }
+
+        EnqueueCopy(framed, flush);
+    }
+
+    private void EnqueueCopy(ReadOnlyMemory<byte> framed, bool flush)
+    {
+        var copy = ArrayPool<byte>.Shared.Rent(framed.Length);
+        framed.Span.CopyTo(copy);
+        EnqueueRented(copy, framed.Length, flushImmediately: flush);
+    }
+
+    private bool TryOwnSocket()
+    {
+        if (Volatile.Read(ref pendingFrames) != 0 || disposed != 0)
+            return false;
+
+        if (Interlocked.CompareExchange(ref _socketOwner, 1, 0) != 0)
+            return false;
+
+        if (Volatile.Read(ref pendingFrames) != 0 || disposed != 0)
+        {
+            Volatile.Write(ref _socketOwner, 0);
+            return false;
+        }
+
+        return true;
+    }
+
+    private async ValueTask OwnSocketAsync()
+    {
+        var spin = new SpinWait();
+        while (Interlocked.CompareExchange(ref _socketOwner, 1, 0) != 0)
+        {
+            if (spin.NextSpinWillYield)
+                await Task.Yield();
+            else
+                spin.SpinOnce();
+        }
+    }
+
+    private void ReleaseSocket() => Volatile.Write(ref _socketOwner, 0);
 
     private void ObserveWatermarkCrossing(int depth)
     {
@@ -121,92 +276,24 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         {
             while (await reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
             {
+                await OwnSocketAsync().ConfigureAwait(false);
+                try
+                {
                 // With one shared origin connection the writeLock serializes EnqueueRented then Release,
                 // so the drain often wakes after a single HEADERS. A brief spin lets the next producer
-                // enqueue so coalescing can batch the TLS write.
-                var spinner = new SpinWait();
-                while (!spinner.NextSpinWillYield)
-                {
-                    if (reader.TryPeek(out _))
-                        break;
-                    spinner.SpinOnce();
-                }
+                // enqueue so coalescing can batch the TLS write. A pre-coalesced response skips that spin.
+                if (!reader.TryPeek(out var peeked) || !peeked.FlushImmediately)
+                    SpinForQueuedFrame(reader, extraYields: 0);
 
-                while (reader.TryRead(out var first))
+                while (reader.TryRead(out var headItem))
                 {
                     Interlocked.Decrement(ref pendingFrames);
-                    try
-                    {
-                        // Second grace after taking first frame — next writeLock holder may enqueue.
-                        if (!reader.TryPeek(out _))
-                        {
-                            spinner = new SpinWait();
-                            while (!spinner.NextSpinWillYield)
-                            {
-                                if (reader.TryPeek(out _))
-                                    break;
-                                spinner.SpinOnce();
-                            }
-                        }
-
-                        if (!reader.TryPeek(out _))
-                        {
-                            await WriteLockedAsync(first.AsMemory(), cancellationToken).ConfigureAwait(false);
-                            ArrayPool<byte>.Shared.Return(first.Array!);
-                            continue;
-                        }
-
-                        var total = first.Count;
-                        var frames = coalesceFrames;
-                        frames[0] = first;
-                        var count = 1;
-                        while (count < CoalesceMaxFrames
-                               && total < CoalesceByteBudget
-                               && reader.TryRead(out var next))
-                        {
-                            Interlocked.Decrement(ref pendingFrames);
-                            frames[count++] = next;
-                            total += next.Count;
-                        }
-
-                        if (count == 1)
-                        {
-                            await WriteLockedAsync(first.AsMemory(), cancellationToken).ConfigureAwait(false);
-                            ArrayPool<byte>.Shared.Return(first.Array!);
-                        }
-                        else
-                        {
-                            var coalesced = ArrayPool<byte>.Shared.Rent(total);
-                            try
-                            {
-                                var pos = 0;
-                                for (var i = 0; i < count; i++)
-                                {
-                                    frames[i].AsSpan().CopyTo(coalesced.AsSpan(pos));
-                                    pos += frames[i].Count;
-                                    ArrayPool<byte>.Shared.Return(frames[i].Array!);
-                                    frames[i] = default;
-                                }
-
-                                await WriteLockedAsync(coalesced.AsMemory(0, total), cancellationToken).ConfigureAwait(false);
-                            }
-                            finally
-                            {
-                                ArrayPool<byte>.Shared.Return(coalesced);
-                                for (var i = 0; i < count; i++)
-                                {
-                                    if (frames[i].Array != null)
-                                        ArrayPool<byte>.Shared.Return(frames[i].Array!);
-                                }
-                            }
-                        }
-                    }
-                    catch
-                    {
-                        if (first.Array != null)
-                            ArrayPool<byte>.Shared.Return(first.Array);
-                        throw;
-                    }
+                    await WriteBatchAsync(reader, headItem, cancellationToken).ConfigureAwait(false);
+                }
+                }
+                finally
+                {
+                    ReleaseSocket();
                 }
             }
         }
@@ -219,10 +306,217 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
             while (reader.TryRead(out var leftover))
             {
                 Interlocked.Decrement(ref pendingFrames);
-                if (leftover.Array != null)
-                    ArrayPool<byte>.Shared.Return(leftover.Array);
+                ReleaseBatchBuffer(leftover);
+                leftover.Completion?.OnBatchWritten();
             }
         }
+    }
+
+    /// <summary>
+    ///     Writes one dequeued batch, coalescing the frames queued directly behind it into a single
+    ///     transport write when that is cheaper than writing it alone.
+    /// </summary>
+    private async ValueTask WriteBatchAsync(ChannelReader<FrameItem> reader, FrameItem firstItem,
+        CancellationToken cancellationToken)
+    {
+        // Unary gRPC is HEADERS + a small DATA + trailer HEADERS, often already in the intake buffer. A
+        // pre-yield spin ends before the frame loop enqueues the next one, so Managed TLS sealed a record
+        // and a socket write per frame. One extra yield is enough for that cohort and is not used for
+        // WINDOW_UPDATE / PING. A complete response and the bulk body slots do not spin at all.
+        if (!firstItem.FlushImmediately)
+            SpinForQueuedFrame(reader, ExtraCoalesceYields(firstItem.Segment));
+
+        if (!CanCoalesce(reader, firstItem, out var peekedNext))
+        {
+            await WriteItemAsync(firstItem, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        var items = coalesceItems;
+        items[0] = firstItem;
+        var count = CollectFrames(reader, peekedNext, out var total);
+        if (count == 1)
+        {
+            // The peeked sibling was rejected (budget or ownership): this is still a single-batch write, so
+            // it keeps the single-batch flush rules.
+            items[0] = default;
+            await WriteItemAsync(firstItem, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            if (firstItem.Buffer!.Length >= firstItem.Offset + total)
+            {
+                // Append the siblings into the head's own rent: no third 64 KiB rent, and the head bytes are
+                // never copied. The head keeps ownership, so the finally below returns it.
+                AppendIntoFirst(items, count, firstItem);
+                await WriteLockedAsync(firstItem.Buffer!.AsMemory(firstItem.Offset, total), cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                await WriteFlattenedAsync(items, count, total, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (firstItem.FlushImmediately)
+                await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            // A fault part-way through the append leaves later frames still owned here.
+            for (var i = 0; i < count; i++)
+                ReleaseCollected(items, i);
+        }
+    }
+
+    /// <summary>
+    ///     True when this head may take the frames queued directly behind it. A batch that already fills
+    ///     half the coalesce budget is one TLS record group on its own — copying it into a third 64 KiB rent
+    ///     to append a short sibling writes more bytes than the syscall it saves — and a batch that carries
+    ///     a completion owns its rent outright.
+    /// </summary>
+    private static bool CanCoalesce(ChannelReader<FrameItem> reader, FrameItem head, out FrameItem next)
+    {
+        next = default;
+        if (head.CompleteBatch || head.Completion != null || head.Length >= DirectWriteBytes)
+            return false;
+        return reader.TryPeek(out next);
+    }
+
+    /// <summary>Gathers the coalescable frames behind the head; returns the total frame count.</summary>
+    private int CollectFrames(ChannelReader<FrameItem> reader, FrameItem next, out int total)
+    {
+        var items = coalesceItems;
+        total = items[0].Length;
+        var count = 1;
+        while (count < CoalesceMaxFrames && total + next.Length <= CoalesceByteBudget)
+        {
+            if (next.Completion != null || next.CompleteBatch)
+                break;
+            if (!reader.TryRead(out var taken))
+                break;
+            Interlocked.Decrement(ref pendingFrames);
+            items[count++] = taken;
+            total += taken.Length;
+            if (!reader.TryPeek(out next))
+                break;
+        }
+
+        return count;
+    }
+
+    /// <summary>Copies the collected siblings into the head's own rent and releases their buffers.</summary>
+    private void AppendIntoFirst(FrameItem[] items, int count, FrameItem head)
+    {
+        var buffer = head.Buffer!;
+        var pos = head.Offset + head.Length;
+        for (var i = 1; i < count; i++)
+        {
+            items[i].Segment.AsSpan().CopyTo(buffer.AsSpan(pos));
+            pos += items[i].Length;
+            ReleaseCollected(items, i);
+        }
+    }
+
+    /// <summary>
+    ///     Flattens the collected frames into one rent when the head has no slack for them. This is the
+    ///     only path that touches every byte, so it is kept out of the common case.
+    /// </summary>
+    private async ValueTask WriteFlattenedAsync(FrameItem[] items, int count, int total,
+        CancellationToken cancellationToken)
+    {
+        var coalesced = ArrayPool<byte>.Shared.Rent(total);
+        try
+        {
+            var pos = 0;
+            for (var i = 0; i < count; i++)
+            {
+                items[i].Segment.AsSpan().CopyTo(coalesced.AsSpan(pos));
+                pos += items[i].Length;
+                ReleaseCollected(items, i);
+            }
+
+            await WriteLockedAsync(coalesced.AsMemory(0, total), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReturnRent(coalesced);
+        }
+    }
+
+    /// <summary>
+    ///     Returns and clears one collected frame. Idempotent, so both the flatten loop and the failure
+    ///     sweep can call it.
+    /// </summary>
+    private void ReleaseCollected(FrameItem[] items, int index)
+    {
+        if (items[index].Buffer is { } owned)
+        {
+            ReturnRent(owned);
+            items[index] = default;
+        }
+    }
+
+    /// <summary>Writes one enqueued batch, releases its buffer, then signals its completion.</summary>
+    private async ValueTask WriteItemAsync(FrameItem item, CancellationToken cancellationToken)
+    {
+        var segment = item.Segment;
+        try
+        {
+            await WriteLockedAsync(segment.AsMemory(), cancellationToken).ConfigureAwait(false);
+            if (item.FlushImmediately || EndsMessage(segment))
+                await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseBatchBuffer(item);
+            item.Completion?.OnBatchWritten();
+        }
+    }
+
+    /// <summary>
+    ///     Releases a written or abandoned batch. A batch with a completion keeps its buffer: the producer
+    ///     still owns the slot and refills it on the completion callback.
+    /// </summary>
+    private void ReleaseBatchBuffer(FrameItem item)
+    {
+        if (item.Completion == null && item.Buffer != null)
+            ReturnRent(item.Buffer);
+    }
+
+    /// <summary>True when the frame ends a message: a HEADERS frame, or any frame with END_STREAM set.</summary>
+    internal static bool EndsMessage(ArraySegment<byte> frame) =>
+        frame.Count > 4 && (frame[3] == 1 || (frame[4] & 0x1) != 0);
+
+    /// <summary>
+    ///     DATA (0) and HEADERS (1) at or under this size take one short spin so a sibling frame already
+    ///     in the intake buffer joins this write. A gRPC unary response is HEADERS + a short DATA + trailer
+    ///     HEADERS, and a message that fits one 8 KiB buffer is the common unary case; larger bodies are
+    ///     bulk and do not benefit from waiting for a sibling.
+    /// </summary>
+    internal const int SmallUnaryFrameBytes = 8192;
+    /// <summary>
+    ///     DATA (0) and HEADERS (1) under <see cref="SmallUnaryFrameBytes"/> take one short spin so a
+    ///     sibling frame already in the intake buffer joins this write. Control frames do not.
+    /// </summary>
+    internal static int ExtraCoalesceYields(ArraySegment<byte> frame)
+    {
+        if (frame.Count is < 9 or > SmallUnaryFrameBytes || frame.Array == null)
+            return 0;
+        var type = frame.Array[frame.Offset + 3];
+        return type <= 1 ? 1 : 0;
+    }
+
+    private static void SpinForQueuedFrame(ChannelReader<FrameItem> reader, int extraYields)
+    {
+        if (reader.TryPeek(out _))
+            return;
+
+        // An empty queue must not yield or spin for a full pass. One short spin is enough for a
+        // sibling frame that is already being enqueued.
+        if (extraYields > 0)
+            Thread.SpinWait(8);
     }
 
     private ValueTask WriteLockedAsync(ReadOnlyMemory<byte> memory, CancellationToken cancellationToken)
@@ -307,5 +601,35 @@ internal sealed class Http2FrameWriter : IAsyncDisposable
         catch { /* ignore */ }
 
         cts.Dispose();
+    }
+
+    private readonly struct FrameItem
+    {
+        public FrameItem(byte[] buffer, int offset, int length, bool flushImmediately, bool completeBatch = false,
+            IBatchWriteCompletion? completion = null)
+        {
+            Buffer = buffer;
+            Offset = offset;
+            Length = length;
+            FlushImmediately = flushImmediately;
+            CompleteBatch = completeBatch;
+            Completion = completion;
+        }
+
+        public byte[]? Buffer { get; }
+
+        public int Offset { get; }
+
+        public int Length { get; }
+
+        public bool FlushImmediately { get; }
+
+        /// <summary>True when the buffer already holds a whole TLS record group of DATA frames.</summary>
+        public bool CompleteBatch { get; }
+
+        /// <summary>Signalled once this batch has been written and its buffer returned; never coalesced.</summary>
+        public IBatchWriteCompletion? Completion { get; }
+
+        public ArraySegment<byte> Segment => new(Buffer!, Offset, Length);
     }
 }

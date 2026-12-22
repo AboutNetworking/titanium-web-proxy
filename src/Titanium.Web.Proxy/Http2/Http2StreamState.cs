@@ -75,6 +75,9 @@ internal sealed class Http2StreamState
     /// </summary>
     internal bool ResponseDataCompressedRelay { get; set; }
 
+    /// <summary>Response headers or response DATA have been forwarded on a compressed relay.</summary>
+    internal bool ResponseHeadersForwarded { get; set; }
+
     /// <summary>Mark request-side DATA for compressed relay after unchanged BeforeRequest.</summary>
     internal void EnableRequestDataCompressedRelay()
     {
@@ -88,7 +91,15 @@ internal sealed class Http2StreamState
         ResponseDataCompressedRelay = true;
         IsCompressedRelay = true;
         CapturedCompressedHeaders = null;
+        // Compressed HEADERS bypass QueueSendHeader, which is the only other writer of this flag.
+        // Trailer re-encode after a handler edit must still be admitted onto the writer FIFO.
+        // ResponseHeadersForwarded stays false until the HEADERS frame is actually queued.
+        if (SessionArgs?.HttpClient.Response is { } response)
+            response.Http2HeadersQueued = true;
     }
+
+    /// <summary>The response HEADERS frame is on the client writer.</summary>
+    internal void NoteResponseHeadersQueued() => ResponseHeadersForwarded = true;
 
     /// <summary>
     ///     Cancelled when this stream is individually reset (RST_STREAM) or the peer GOAWAYs past it, so a
@@ -102,6 +113,21 @@ internal sealed class Http2StreamState
 
     /// <summary>True once the response side (server -> proxy -> client) has seen END_STREAM or been reset.</summary>
     public bool ResponseClosed { get; set; }
+
+    /// <summary>
+    ///     True once the origin reset this stream after it had already answered, while the client was still
+    ///     uploading. The request half is dead toward the origin, so no further request bytes may be
+    ///     forwarded, but the client→proxy half is still open: the trailing DATA must be consumed for
+    ///     flow-control hygiene and the shell must stay registered until the client's own END_STREAM.
+    ///     <para>
+    ///         Distinct from <see cref="RequestClosed"/> on purpose. Setting that flag here would make
+    ///         <see cref="IsClosed"/> true immediately (the response half is already closed), which
+    ///         removed the shell mid-upload and answered the client's remaining DATA with
+    ///         <c>RST_STREAM(STREAM_CLOSED)</c> — the exact failure an early-response origin (origin
+    ///         answers after 8 KiB of a 64 KiB upload) produces.
+    ///     </para>
+    /// </summary>
+    public bool UploadAbandoned { get; set; }
 
     /// <summary>
     ///     Set once a synthetic (proxy-generated) response has been dispatched for this stream so its
@@ -152,11 +178,32 @@ internal sealed class Http2StreamState
     internal Channel<ReadOnlyMemory<byte>>? InboundTunnelChannel { get; set; }
 
     /// <summary>
+    ///     Direct origin writer for an h2→h1 WebSocket tunnel. Takes the place of <see cref="InboundTunnelChannel"/>
+    ///     so each DATA payload is not handed across a bounded channel.
+    /// </summary>
+    internal ExtendedConnectOriginSink? OriginSink { get; set; }
+
+    /// <summary>
     ///     Bounded channel of inbound request DATA payloads for <see cref="IsExternalBridge"/> streams
     ///     when the body was not buffered via <c>GetRequestBody</c>. Each item is an ArrayPool-rented
     ///     buffer; the bridge reader must <c>ArrayPool&lt;byte&gt;.Return</c> after writing to the origin.
     /// </summary>
     internal Channel<(byte[] Buffer, int Length)>? InboundRequestBodyChannel { get; set; }
+
+    /// <summary>Session-less H2→H1 reverse stream. No <see cref="SessionEventArgs"/> is attached.</summary>
+    internal bool IsSessionlessH2H1 { get; set; }
+
+    /// <summary>Bodiless H2→H1 stream kept off <see cref="Http2ConnectionState.Streams"/> and both flow maps.</summary>
+    internal bool SessionlessUntracked { get; set; }
+
+    /// <summary>Client send-flow was registered later because the response did not fit the initial window.</summary>
+    internal bool SessionlessFlowRegistered { get; set; }
+
+    /// <summary>Set synchronously when RST_STREAM wins the stream, before the token is cancelled.</summary>
+    internal bool IsReset;
+
+    /// <summary>Pooled inbound body for a small POST/PUT on the session-less path. The round trip returns it.</summary>
+    internal H2H1InboundBody? SessionlessBody { get; set; }
 
     /// <summary>
     ///     1 once a single reader owns <see cref="InboundRequestBodyChannel"/>. The body pump and
@@ -174,6 +221,7 @@ internal sealed class Http2StreamState
     /// </summary>
     internal void CompleteAndDrainRequestBodyChannel()
     {
+        SessionlessBody?.Cancel();
         var channel = InboundRequestBodyChannel;
         if (channel == null)
             return;
@@ -208,6 +256,15 @@ internal sealed class Http2StreamState
         SessionArgs = null;
         IsCompressedRelay = true;
         ResetMutableFields();
+    }
+
+    internal void ResetForSessionless(int streamId)
+    {
+        StreamId = streamId;
+        SessionArgs = null;
+        IsCompressedRelay = false;
+        ResetMutableFields();
+        IsSessionlessH2H1 = true;
     }
 
     internal void ResetForSession(int streamId, SessionEventArgs sessionArgs)
@@ -247,8 +304,7 @@ internal sealed class Http2StreamState
         if (reset)
             return;
 
-        try { Cancellation.Dispose(); }
-        catch { /* ignore */ }
+        // A cancelled source may still be inside CancelAsync. Abandon it; disposing here races that call.
         Cancellation = new CancellationTokenSource();
     }
 
@@ -259,12 +315,14 @@ internal sealed class Http2StreamState
 
         RequestClosed = false;
         ResponseClosed = false;
+        UploadAbandoned = false;
         SyntheticTask = null;
         FinalizedFlag = 0;
         IsExtendedConnect = false;
         ExtendedConnectProtocol = null;
         ExtendedConnectEstablished = false;
         InboundTunnelChannel = null;
+        OriginSink = null;
         InboundRequestBodyChannel = null;
         RequestBodyReaderClaimed = 0;
         OriginHeadersFlushed = null;
@@ -277,5 +335,11 @@ internal sealed class Http2StreamState
         CapturedStatusCode = 0;
         RequestDataCompressedRelay = false;
         ResponseDataCompressedRelay = false;
+        ResponseHeadersForwarded = false;
+        IsSessionlessH2H1 = false;
+        IsReset = false;
+        SessionlessBody = null;
+        SessionlessUntracked = false;
+        SessionlessFlowRegistered = false;
     }
 }

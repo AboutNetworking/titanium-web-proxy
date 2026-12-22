@@ -328,6 +328,76 @@ public class RunCommandExecuteCoreBehaviorTests
     }
 
     [TestMethod]
+    public void ResolveManagedStack_PrefersTheFlagThenTheEnvironment()
+    {
+        Assert.IsTrue(RunCommand.ParseManagedStack(["run", "--managed-stack"]));
+        Assert.IsFalse(RunCommand.ParseManagedStack(["run", "--managed-stack=false"]));
+        Assert.IsTrue(RunCommand.ParseManagedStack(["run", "--managed-stack", "1"]));
+        Assert.IsNull(RunCommand.ParseManagedStack(["run", "-c", "twp.yaml"]));
+
+        var previous = Environment.GetEnvironmentVariable("TITANIUM_MANAGED_STACK");
+        try
+        {
+            Environment.SetEnvironmentVariable("TITANIUM_MANAGED_STACK", "true");
+            Assert.IsFalse(RunCommand.ResolveManagedStack(false));
+            Assert.IsTrue(RunCommand.ResolveManagedStack(null));
+            Environment.SetEnvironmentVariable("TITANIUM_MANAGED_STACK", "0");
+            Assert.IsFalse(RunCommand.ResolveManagedStack(null));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TITANIUM_MANAGED_STACK", previous);
+        }
+
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.Apply(proxy, new ServerConfig { ManagedTls = true });
+        RunCommand.ApplyManagedStackOverride(proxy, false);
+        Assert.IsFalse(proxy.UseManagedTlsStack);
+        Assert.IsFalse(proxy.UseManagedQuicStack);
+    }
+
+    [TestMethod]
+    public void LinuxTransport_FlagOverridesTheConfigFile()
+    {
+        Assert.AreEqual(LinuxTransportMode.IoUring, RunCommand.ParseLinuxTransport(["run", "--linux-transport", "IoUring"]));
+        Assert.AreEqual(LinuxTransportMode.Epoll, RunCommand.ParseLinuxTransport(["run", "--linux-transport=epoll"]));
+        Assert.AreEqual(LinuxTransportMode.NetworkStream, RunCommand.ParseLinuxTransport(["run", "--linux-transport", "networkstream"]));
+        Assert.IsNull(RunCommand.ParseLinuxTransport(["run", "-c", "twp.yaml"]));
+        Assert.ThrowsExactly<ArgumentException>(() => RunCommand.ParseLinuxTransport(["run", "--linux-transport", "udp"]));
+        Assert.ThrowsExactly<ArgumentException>(() => RunCommand.ParseLinuxTransport(["run", "--linux-transport=99"]));
+
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.Apply(proxy, new ServerConfig { LinuxTransport = "Epoll" });
+        Assert.AreEqual(LinuxTransportMode.Epoll, proxy.LinuxTransport);
+        RunCommand.ApplyLinuxTransportOverride(proxy, RunCommand.ParseLinuxTransport(["run", "--linux-transport=IoUring"]));
+        Assert.AreEqual(LinuxTransportMode.IoUring, proxy.LinuxTransport);
+
+        Assert.AreEqual(LinuxTransportMode.Auto, RunCommand.ParseLinuxTransport(["run", "--linux-transport", "  auto  "]));
+        Assert.AreEqual(LinuxTransportMode.Auto, RunCommand.ParseLinuxTransport(
+            ["run", "--linux-transport", "epoll", "--linux-transport=auto"]));
+        Assert.ThrowsExactly<ArgumentException>(() => RunCommand.ParseLinuxTransport(["run", "--linux-transport"]));
+        Assert.ThrowsExactly<ArgumentException>(() => RunCommand.ParseLinuxTransport(["run", "--linux-transport="]));
+
+        using var counts = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.Apply(counts, new ServerConfig
+        {
+            LinuxTransport = "  NetworkStream  ",
+            IoUringShards = 2,
+            IoUringBuffers = 32,
+        });
+        Assert.AreEqual(LinuxTransportMode.NetworkStream, counts.LinuxTransport);
+        Assert.AreEqual(2, counts.IoUringShards);
+        Assert.AreEqual(32, counts.IoUringBuffers);
+
+        using var ignored = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.Apply(ignored, new ServerConfig { LinuxTransport = "   " });
+        ServerConfigApplier.Apply(ignored, new ServerConfig { LinuxTransport = "udp" });
+        Assert.AreEqual(LinuxTransportMode.Auto, ignored.LinuxTransport);
+        RunCommand.ApplyLinuxTransportOverride(ignored, null);
+        Assert.AreEqual(LinuxTransportMode.Auto, ignored.LinuxTransport);
+    }
+
+    [TestMethod]
     public void ResolveLocalZone_PrefersOverrideThenServerThenNull()
     {
         var previous = Environment.GetEnvironmentVariable("TITANIUM_ZONE");

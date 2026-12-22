@@ -49,19 +49,19 @@ namespace Titanium.Web.Proxy.Http2
         internal const int InitialConnectionWindowIncrement = 15663105;
 
         /// <summary>
-        ///     768 KiB stream receive window advertised to the HTTP/2 client via SETTINGS_INITIAL_WINDOW_SIZE
-        ///     (768 KiB). RFC default 65535 is one byte short of a 64 KiB POST and serializes concurrent uploads.
+        ///     2 MiB stream receive window advertised to the HTTP/2 client via SETTINGS_INITIAL_WINDOW_SIZE
+        ///     RFC default 65535 is one byte short of a 64 KiB POST and serializes concurrent uploads; the larger window keeps more bytes in flight so receive-credit WINDOW_UPDATE is granted less frequently.
         /// </summary>
-        internal const int ClientInitialStreamWindowSize = 768 * 1024;
+        internal const int ClientInitialStreamWindowSize = 2 * 1024 * 1024;
 
         /// <summary>
-        ///     1 MiB connection receive window for the HTTP/2 client. Sent as a connection-level
+        ///     2 MiB connection receive window for the HTTP/2 client. Sent as a connection-level
         ///     WINDOW_UPDATE increment of <see cref="ClientConnectionWindowIncrement"/>.
         /// </summary>
-        internal const int ClientInitialConnectionWindowSize = 1024 * 1024;
+        internal const int ClientInitialConnectionWindowSize = 2 * 1024 * 1024;
 
         /// <summary>
-        ///     Connection WINDOW_UPDATE increment toward the client: 1 MiB − RFC default 65535.
+        ///     Connection WINDOW_UPDATE increment toward the client: 2 MiB − RFC default 65535.
         /// </summary>
         internal const int ClientConnectionWindowIncrement =
             ClientInitialConnectionWindowSize - Http2FlowController.InitialConnectionWindow;
@@ -225,7 +225,8 @@ namespace Titanium.Web.Proxy.Http2
             Func<CancellationToken, Task<TcpServerConnection>>? openOriginConnectionAsync = null,
             bool forceStaticHpackForMitmUnchangedRelay = false,
             bool advertisesConnectProtocol = false,
-            bool advertiseWebTransport = false)
+            bool advertiseWebTransport = false,
+            H2H1BridgeContext? sessionlessH2H1 = null)
         {
             resourceLimits ??= ProxyResourceLimits.Default;
             // enableRfc8441 keeps its historical name. Together with advertisesConnectProtocol it
@@ -239,6 +240,7 @@ namespace Titanium.Web.Proxy.Http2
                 resourceLimits.MaxDeferredOutboundBytesPerStream,
                 resourceLimits.Http2WindowUpdateTimeoutSeconds);
             connectionState.AdvertiseWebTransport = advertiseWebTransport;
+            connectionState.SessionlessH2H1 = sessionlessH2H1;
 
             try
             {
@@ -270,7 +272,6 @@ namespace Titanium.Web.Proxy.Http2
             // streams may relay via the primary leg while mutated streams re-encode through
             // QueueSendHeaderTowardServer onto the same serverStream — enabling the pool would
             // dispose ServerFrameWriter and race those writes with the pool's primary Writer.
-            // Tip A/B (MITM MaxOrigin=2 + pool): Lite err%~29 / RSS blow-up — keep disabled.
             var useMultiOrigin = canCompressedRelayTopology
                 && !httpInterceptionEnabled
                 && connectionState.Http2RelayValidation == PolicyMode.Disabled
@@ -355,6 +356,7 @@ namespace Titanium.Web.Proxy.Http2
             // completion (e.g. the connection was torn down mid-request) must still get exactly one
             // AfterResponse + Dispose, matching HTTP/1.x's `finally { OnAfterResponse(args); args.Dispose(); }`
             // for every session regardless of how it ended.
+            connectionState.CancelAllBodiless();
             foreach (var leftover in connectionState.Streams.Values)
             {
                 // Same rationale as the RST_STREAM case above: a stream still in-flight when the whole
@@ -405,26 +407,63 @@ namespace Titanium.Web.Proxy.Http2
             foreach (var leg in originPool.SnapshotLegs())
                 EnsureLegReceive(leg);
 
+            Task[] running = Array.Empty<Task>();
+            Task[]? waitSet = null;
+            var lastKnownLegCount = -1;
+            var runningDirty = true;
+
             try
             {
                 while (!cancellationToken.IsCancellationRequested)
                 {
-                    foreach (var leg in originPool.SnapshotLegs())
-                        EnsureLegReceive(leg);
+                    if (originPool.IsDisposed)
+                        return;
 
-                    var running = tasks.Values.ToArray();
-                    if (running.Length == 0)
+                    var legCount = originPool.LegCount;
+                    if (runningDirty || legCount != lastKnownLegCount)
                     {
-                        await Task.Delay(1, cancellationToken).ConfigureAwait(false);
+                        foreach (var leg in originPool.SnapshotLegs())
+                            EnsureLegReceive(leg);
+
+                        running = tasks.IsEmpty ? Array.Empty<Task>() : tasks.Values.ToArray();
+                        lastKnownLegCount = legCount;
+                        runningDirty = false;
+                        waitSet = null;
+                    }
+
+                    // Subscribe before re-checking the count so an add that lands between the
+                    // snapshot and the wait still completes the task we are about to observe.
+                    var signal = originPool.WaitForLegAddedAsync(cancellationToken);
+                    if (originPool.IsDisposed || cancellationToken.IsCancellationRequested)
+                        return;
+                    if (originPool.LegCount != lastKnownLegCount)
+                    {
+                        runningDirty = true;
                         continue;
                     }
 
-                    // Poll so newly opened overflow legs get a receive loop without waiting for an
-                    // existing leg to finish (AssignStreamAsync can open legs while primary is busy).
-                    var poll = Task.Delay(5, cancellationToken);
-                    var completed = await Task.WhenAny(running.Append(poll)).ConfigureAwait(false);
-                    if (ReferenceEquals(completed, poll))
+                    if (running.Length == 0)
+                    {
+                        await signal.ConfigureAwait(false);
+                        runningDirty = true;
                         continue;
+                    }
+
+                    if (waitSet == null || waitSet.Length != running.Length + 1)
+                    {
+                        waitSet = new Task[running.Length + 1];
+                        Array.Copy(running, waitSet, running.Length);
+                    }
+
+                    waitSet[running.Length] = signal;
+                    var completed = await Task.WhenAny(waitSet).ConfigureAwait(false);
+                    if (ReferenceEquals(completed, signal))
+                    {
+                        if (originPool.IsDisposed || cancellationToken.IsCancellationRequested)
+                            return;
+                        runningDirty = true;
+                        continue;
+                    }
 
                     Http2OriginRelayPool.OriginLeg? completedLeg = null;
                     foreach (var kvp in tasks) // NOSONAR S3267 -- Explicit loop avoids LINQ enumerator allocation on hot path.
@@ -437,7 +476,10 @@ namespace Titanium.Web.Proxy.Http2
                     }
 
                     if (completedLeg != null)
+                    {
                         tasks.TryRemove(completedLeg, out _);
+                        runningDirty = true;
+                    }
 
                     var primaryEnded = completedLeg != null
                         && ReferenceEquals(completedLeg, originPool.PrimaryLeg);

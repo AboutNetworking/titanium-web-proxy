@@ -1,8 +1,8 @@
 ﻿using System;
-using System.Diagnostics;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication.ExtendedProtection;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.Diagnostics;
@@ -34,6 +34,7 @@ internal class TcpServerConnection : IDisposable
     {
         TcpSocket = tcpSocket;
         LastAccess = DateTime.UtcNow;
+        LastAccessTick64 = Environment.TickCount64;
         ProxyServer = proxyServer;
         ProxyServer.UpdateServerConnectionCount(true);
         Stream = stream;
@@ -122,6 +123,12 @@ internal class TcpServerConnection : IDisposable
     internal Socket TcpSocket { get; }
 
     /// <summary>
+    ///     True once ownership of the underlying socket descriptor has been transferred to another owner (the inline
+    ///     origin-TLS reactor), so disposal must not close it.
+    /// </summary>
+    internal bool SocketOwnershipTransferred { get; set; }
+
+    /// <summary>
     ///     Physical peer of the established upstream TCP socket.
     ///     When an upstream proxy is used this is the proxy hop, not the origin.
     /// </summary>
@@ -133,9 +140,21 @@ internal class TcpServerConnection : IDisposable
     internal HttpServerStream Stream { get; }
 
     /// <summary>
-    ///     Last time this connection was used
+    ///     Last time this connection was used. Pool admission uses <see cref="LastAccessTick64" />
+    ///     so the rent and release path does not call <see cref="DateTime.UtcNow" />.
     /// </summary>
     internal DateTime LastAccess { get; set; }
+
+    /// <summary>
+    ///     <see cref="Environment.TickCount64" /> at the last pool touch. Monotonic for the process lifetime.
+    /// </summary>
+    internal long LastAccessTick64 { get; set; }
+
+    /// <summary>Stamps the pool clock without a wall-clock read.</summary>
+    internal void MarkPoolAccess()
+    {
+        LastAccessTick64 = Environment.TickCount64;
+    }
 
     private int exchangesStarted;
 
@@ -149,15 +168,33 @@ internal class TcpServerConnection : IDisposable
     /// <summary>Records that a request is about to be written; returns whether the connection was already used.</summary>
     internal bool MarkExchangeStarted()
     {
-        Volatile.Write(ref lastExchangeStartTimestamp, Stopwatch.GetTimestamp());
+        // TickCount64 is the pool clock. The idle windows are whole seconds, so a performance counter is wasted here.
+        Volatile.Write(ref lastExchangeStartTick64, Environment.TickCount64);
         return Interlocked.Increment(ref exchangesStarted) > 1;
     }
 
-    private long lastExchangeStartTimestamp;
+    private long lastExchangeStartTick64;
 
     /// <summary>Time since the most recent request was written on this connection.</summary>
-    internal TimeSpan SinceLastExchangeStarted =>
-        Stopwatch.GetElapsedTime(Volatile.Read(ref lastExchangeStartTimestamp));
+    internal TimeSpan SinceLastExchangeStarted
+    {
+        get
+        {
+            long started = Volatile.Read(ref lastExchangeStartTick64);
+            if (started == 0)
+            {
+                return TimeSpan.MaxValue;
+            }
+
+            long elapsed = Environment.TickCount64 - started;
+            if (elapsed < 0)
+            {
+                elapsed = 0;
+            }
+
+            return TimeSpan.FromMilliseconds(elapsed);
+        }
+    }
 
     /// <summary>
     ///     True when the connection already served a request and has been quiet for at least
@@ -191,9 +228,73 @@ internal class TcpServerConnection : IDisposable
     internal string CacheKey { get; set; }
 
     /// <summary>
+    ///     Pool bucket this connection was last stored in. Set once it is associated, so a later release
+    ///     does not look the key up again. Cleared when that bucket has been removed.
+    /// </summary>
+    internal TcpConnectionFactory.ConnectionBucket? PoolBucket { get; set; }
+
+    /// <summary>
     ///     Is this connection authenticated via WinAuth
     /// </summary>
     internal bool IsWinAuthenticated { get; set; }
+
+    /// <summary>
+    ///     Endpoint channel binding (<c>tls-server-end-point</c>, RFC 5929) of the origin TLS handshake,
+    ///     or <see langword="null" /> for a cleartext hop, a managed TLS stack that does not expose a
+    ///     transport context, or before the handshake completed.
+    ///     <para>
+    ///         Extended protection (EPA/CBT) binds an NTLM/Negotiate token to the exact origin TLS
+    ///         endpoint, so an origin that enforces it rejects a token that was produced without the
+    ///         binding. Kept on the connection (not per session) because the binding describes this
+    ///         TLS socket and every session that later reuses the socket needs the same one.
+    ///     </para>
+    ///     <para>Owned by this connection and disposed with it.</para>
+    /// </summary>
+    internal ChannelBinding? OriginChannelBinding { get; set; }
+
+    /// <summary>True when this connection carries a usable origin endpoint channel binding.</summary>
+    internal bool HasOriginChannelBinding => OriginChannelBinding != null;
+
+    /// <summary>
+    ///     True once <see cref="AuthDiagnosticKind.ChannelBindingUnavailable" /> has been reported for this
+    ///     connection. Extended protection cannot work on a TLS hop whose handshake exposed no binding, and
+    ///     every re-authentication on the socket would hit the same condition, so the signal is reported once
+    ///     per connection instead of once per request.
+    /// </summary>
+    internal bool ChannelBindingUnavailableReported { get; set; }
+
+    /// <summary>
+    ///     Client connection this origin socket is pinned to because a connection-oriented
+    ///     (NTLM/Negotiate/Kerberos) authentication handshake is in progress on it, or
+    ///     <see langword="null" /> when the socket is not pinned. A pinned socket belongs to exactly
+    ///     one client session: it is never returned to the shared pool and is closed when that
+    ///     session ends (or when a handshake leg fails), because every further leg of the handshake
+    ///     is only valid on this same TCP connection.
+    /// </summary>
+    internal TcpClientConnection? PinnedClientConnection { get; private set; }
+
+    /// <summary>
+    ///     True while this connection is pinned to a connection-oriented authentication handshake.
+    /// </summary>
+    internal bool IsAuthenticationPinned => PinnedClientConnection != null;
+
+    /// <summary>
+    ///     Pins this origin connection to <paramref name="clientConnection" /> for a pass-through
+    ///     NTLM/Negotiate/Kerberos handshake. Marking the connection authenticated as well means a
+    ///     socket abandoned mid-handshake is disposed by <see cref="Tcp.TcpConnectionFactory.Release" />
+    ///     instead of being pooled for an unrelated client.
+    ///     <para>
+    ///         A socket only ever belongs to the session that started the handshake: a second call -
+    ///         whether a repeat leg from the same session or a stray call from another one - must not
+    ///         transfer ownership, because the SSPI context in flight is bound to the original peer.
+    ///     </para>
+    /// </summary>
+    internal void PinToClientConnection(TcpClientConnection clientConnection)
+    {
+        // First writer wins; only the empty case adopts the caller.
+        PinnedClientConnection ??= clientConnection;
+        IsWinAuthenticated = true;
+    }
 
     /// <summary>
     ///     True when a per-session client certificate was presented on this TLS connection.
@@ -265,6 +366,12 @@ internal class TcpServerConnection : IDisposable
 
         if (disposing)
         {
+            // The channel binding wraps a platform handle for this TLS endpoint; it is released with the
+            // connection rather than left to finalization, because every session that re-authenticated
+            // through this socket already copied what it needed.
+            OriginChannelBinding?.Dispose();
+            OriginChannelBinding = null;
+
             // No finalizer: sockets/streams already have their own finalization, and scheduling
             // Task.Run / logging from a finalizer thread is unsafe.
             Task.Run(async () =>
@@ -275,21 +382,40 @@ internal class TcpServerConnection : IDisposable
                 await Task.Delay(1000);
 
                 ProxyServer.UpdateServerConnectionCount(false);
-
-                Stream.Dispose();
-
-                try
-                {
-                    TcpSocket.Close();
-                }
-                catch (Exception ex)
-                {
-                    Logging.ProxyDiagnostics.ReportBenign(ProxyServer.Logger,
-                        "Failed to close a server socket during disposal.", ex);
-                }
+                CloseTransport();
             });
         }
 
         disposed = true;
+    }
+
+    internal void CloseTransport()
+    {
+        if (SocketOwnershipTransferred)
+        {
+            // The descriptor now belongs to the inline reactor. Dispose the managed stream wrapper to release its
+            // buffers, but do not touch the socket or its io_uring registration.
+            Stream.Dispose();
+            return;
+        }
+
+        // Claim the io_uring socket before the HTTP stream dispose, so Close does not run
+        // while the registration still holds DangerousAddRef.
+        bool uringOwnsSocket = Stream.TryTakeIoUringSocketClose();
+        Stream.Dispose();
+        if (uringOwnsSocket)
+        {
+            return;
+        }
+
+        try
+        {
+            TcpSocket.Close();
+        }
+        catch (Exception ex)
+        {
+            Logging.ProxyDiagnostics.ReportBenign(ProxyServer.Logger,
+                "Failed to close a server socket during disposal.", ex);
+        }
     }
 }

@@ -53,8 +53,22 @@ public partial class ProxyServer
     /// </param>
     private async Task<Http2NegotiationResult> NegotiateHttp2Async(SessionEventArgsBase sessionArgs,
         string remoteHostName, int remotePort, string? connectHost, int? connectPort, bool enablePrefetch,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool originIsHttps = true)
     {
+        // Auto mode discovers HTTP/2 by TLS ALPN only; it never speaks cleartext h2c prior-knowledge.
+        // A cleartext destination (transparent ForwardCleartext reverse, or SOCKS to a plain port)
+        // therefore has no h2 capability this path can prove. Probing it over TLS would open a
+        // TLS handshake to a plain port (always failing, sometimes after burning the ServerHello
+        // budget) and, worse, would record a capability keyed on a TLS destination that the session
+        // then reopens in cleartext - which is exactly the shape that made a `forwardHost` listener
+        // advertise `h2` and then answer with HTTP/1 bytes. Report "no h2" instead, so ALPN and the
+        // origin leg can never disagree.
+        if (!originIsHttps)
+        {
+            ProxyLog.Http2ProbeResult(logger, remoteHostName, false, false, null);
+            return new Http2NegotiationResult(false, null);
+        }
+
         var customUpStreamProxy = sessionArgs.CustomUpStreamProxy;
         if (customUpStreamProxy == null && GetCustomUpStreamProxyFunc != null)
             customUpStreamProxy = await GetCustomUpStreamProxyFunc(sessionArgs);
@@ -75,6 +89,7 @@ public partial class ProxyServer
             null, upStreamEndPoint, externalProxy, connectHost, connectPort);
 
         var learnableOriginTlsFailure = false;
+        DecryptFailureBypassReason? learnableOriginTlsFailureReason = null;
         TcpServerConnection? adoptedColdProbe = null;
         if (!Http2OriginCapabilityCache.TryGet(capabilityCacheKey, out var cachedSupport))
         {
@@ -84,7 +99,7 @@ public partial class ProxyServer
             // waiting tunnels (EOF / "Couldn't authenticate host"). One in-flight probe feeds them all.
             // Only the probe leader adopts the discovery socket as the session connection; waiters
             // receive the cached bool and open their own connection when needed.
-            (cachedSupport, learnableOriginTlsFailure, adoptedColdProbe) =
+            (cachedSupport, learnableOriginTlsFailure, learnableOriginTlsFailureReason, adoptedColdProbe) =
                 await CoalesceHttp2CapabilityProbeAsync(capabilityCacheKey, sessionArgs, remoteHostName,
                     remotePort, connectHost, connectPort, upStreamEndPoint, externalProxy,
                     cancellationToken);
@@ -117,7 +132,8 @@ public partial class ProxyServer
             await TcpConnectionFactory.Release(adoptedColdProbe, true).ConfigureAwait(false);
 
         return new Http2NegotiationResult(cachedSupport, retained,
-            learnableOriginTlsFailure: learnableOriginTlsFailure);
+            learnableOriginTlsFailure: learnableOriginTlsFailure,
+            learnableOriginTlsFailureReason: learnableOriginTlsFailureReason);
     }
 
     /// <summary>
@@ -130,7 +146,8 @@ public partial class ProxyServer
     // Parameter count mirrors GetServerConnection; packing into a heap type would allocate per probe.
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters",
         Justification = "Hot-path probe: keep stack args; do not allocate a parameter object per CONNECT.")]
-    private async Task<(bool Supported, bool LearnableFailure, TcpServerConnection? AdoptedProbe)>
+    private async Task<(bool Supported, bool LearnableFailure, DecryptFailureBypassReason? LearnableReason,
+            TcpServerConnection? AdoptedProbe)>
         CoalesceHttp2CapabilityProbeAsync(
         string capabilityCacheKey, SessionEventArgsBase sessionArgs, string remoteHostName, int remotePort,
         string? connectHost, int? connectPort, IPEndPoint? upStreamEndPoint, IExternalProxy? externalProxy,
@@ -139,25 +156,25 @@ public partial class ProxyServer
         while (true)
         {
             if (Http2OriginCapabilityCache.TryGet(capabilityCacheKey, out var racedCache))
-                return (racedCache, false, null);
+                return (racedCache, false, null, null);
 
-            var probeTcs = new TaskCompletionSource<(bool Supported, bool LearnableFailure)>(
-                TaskCreationOptions.RunContinuationsAsynchronously);
+            var probeTcs = new TaskCompletionSource<(bool Supported, bool LearnableFailure,
+                DecryptFailureBypassReason? LearnableReason)>(TaskCreationOptions.RunContinuationsAsynchronously);
             var probeTask = pendingHttp2CapabilityProbes.GetOrAdd(capabilityCacheKey, probeTcs.Task);
             if (!ReferenceEquals(probeTask, probeTcs.Task))
             {
-                var (supported, learnable) = await probeTask.ConfigureAwait(false);
-                return (supported, learnable, null);
+                var (supported, learnable, learnableReason) = await probeTask.ConfigureAwait(false);
+                return (supported, learnable, learnableReason, null);
             }
 
             var probeStarted = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                var (supported, learnable, adopted) = await ProbeHttp2CapabilityOnceAsync(
+                var (supported, learnable, learnableReason, adopted) = await ProbeHttp2CapabilityOnceAsync(
                     capabilityCacheKey, sessionArgs, remoteHostName, remotePort, connectHost, connectPort,
                     upStreamEndPoint, externalProxy, cancellationToken, probeStarted).ConfigureAwait(false);
-                probeTcs.TrySetResult((supported, learnable));
-                return (supported, learnable, adopted);
+                probeTcs.TrySetResult((supported, learnable, learnableReason));
+                return (supported, learnable, learnableReason, adopted);
             }
             catch (Exception ex)
             {
@@ -173,7 +190,8 @@ public partial class ProxyServer
 
     [SuppressMessage("Major Code Smell", "S107:Methods should not have too many parameters",
         Justification = "Hot-path probe: keep stack args; do not allocate a parameter object per CONNECT.")]
-    private async Task<(bool Supported, bool LearnableFailure, TcpServerConnection? AdoptedProbe)>
+    private async Task<(bool Supported, bool LearnableFailure, DecryptFailureBypassReason? LearnableReason,
+            TcpServerConnection? AdoptedProbe)>
         ProbeHttp2CapabilityOnceAsync(
         string capabilityCacheKey, SessionEventArgsBase sessionArgs, string remoteHostName, int remotePort,
         string? connectHost, int? connectPort, IPEndPoint? upStreamEndPoint, IExternalProxy? externalProxy,
@@ -195,7 +213,7 @@ public partial class ProxyServer
             // Transfer ownership to the leader; do not Release here.
             var adopted = connection;
             connection = null;
-            return (supported, false, adopted);
+            return (supported, false, null, adopted);
         }
         catch (Exception ex)
         {
@@ -207,7 +225,8 @@ public partial class ProxyServer
 
             Diagnostics.ProxyMetrics.Http2ProbeCompleted(probeStarted.Elapsed.TotalMilliseconds);
             ProxyLog.Http2ProbeResult(logger, capabilityCacheKey, false, false, ex);
-            return (false, DecryptFailureLearning.IsLearnableOriginTlsFailure(ex), null);
+            var learnableReason = DecryptFailureLearning.ClassifyOriginTlsFailure(ex);
+            return (false, learnableReason is not null, learnableReason, null);
         }
         finally
         {
@@ -378,7 +397,7 @@ public partial class ProxyServer
                 if (!clientOffersHttp2) return new Http2NegotiationResult(false, null);
 
                 return await NegotiateHttp2Async(sessionArgs, remoteHostName, remotePort, connectHost, connectPort,
-                    enablePrefetch, cancellationToken);
+                    enablePrefetch, cancellationToken, originIsHttps);
         }
     }
 
@@ -635,7 +654,7 @@ public partial class ProxyServer
         }
 
         if (EnableDecryptFailureBypass && negotiation.LearnableOriginTlsFailure)
-            TryRecordDecryptFailure(hostForBypass, error: null, forceBypass: true);
+            TryRecordLearnedProbeFailure(hostForBypass, negotiation);
 
         var requiresHttp11Bridge = negotiation.RequiresHttp11Bridge;
         var requiresH2OriginBridge = negotiation.RequiresH2OriginBridge;
@@ -650,7 +669,8 @@ public partial class ProxyServer
             ApplyDeferredHttp2Negotiation(
                 new Http2NegotiationResult(negotiation.OriginSupportsHttp2, null,
                     negotiation.RequiresHttp11Bridge, negotiation.RequiresH2OriginBridge,
-                    negotiation.LearnableOriginTlsFailure),
+                    negotiation.LearnableOriginTlsFailure,
+                    negotiation.LearnableOriginTlsFailureReason),
                 clientHttp2AlreadyOffered, allowHttpProtocolTranslation,
                 ref requiresHttp11Bridge, ref requiresH2OriginBridge, ref prefetch);
             return (requiresHttp11Bridge, requiresH2OriginBridge, prefetch);

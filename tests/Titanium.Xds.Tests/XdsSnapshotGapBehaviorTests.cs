@@ -1,18 +1,18 @@
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
-using Envoy.Config.Cluster.V3;
-using Envoy.Config.Core.V3;
-using Envoy.Config.Endpoint.V3;
-using Envoy.Config.Route.V3;
-using Envoy.Extensions.TransportSockets.Tls.V3;
-using Envoy.Service.Discovery.V3;
+using Titanium.Xds.Wire.Config.Cluster.V3;
+using Titanium.Xds.Wire.Config.Core.V3;
+using Titanium.Xds.Wire.Config.Endpoint.V3;
+using Titanium.Xds.Wire.Config.Route.V3;
+using Titanium.Xds.Wire.Extensions.TransportSockets.Tls.V3;
+using Titanium.Xds.Wire.Service.Discovery.V3;
 using Google.Protobuf.WellKnownTypes;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Titanium.Web.Proxy.Configuration.Models;
 using Titanium.Xds.Ads;
 using Titanium.Xds.Translation;
-using XdsRoute = Envoy.Config.Route.V3.Route;
-using XdsRouteMatch = Envoy.Config.Route.V3.RouteMatch;
+using XdsRoute = Titanium.Xds.Wire.Config.Route.V3.Route;
+using XdsRouteMatch = Titanium.Xds.Wire.Config.Route.V3.RouteMatch;
 
 namespace Titanium.Xds.Tests;
 
@@ -46,7 +46,7 @@ public class XdsSnapshotGapBehaviorTests
                         {
                             new LbEndpoint
                             {
-                                Endpoint = new Envoy.Config.Endpoint.V3.Endpoint
+                                Endpoint = new Titanium.Xds.Wire.Config.Endpoint.V3.Endpoint
                                 {
                                     Address = new Address { SocketAddress = new SocketAddress { Address = "10.0.0.5" } },
                                 },
@@ -83,7 +83,7 @@ public class XdsSnapshotGapBehaviorTests
                         {
                             new LbEndpoint
                             {
-                                Endpoint = new Envoy.Config.Endpoint.V3.Endpoint
+                                Endpoint = new Titanium.Xds.Wire.Config.Endpoint.V3.Endpoint
                                 {
                                     Address = new Address
                                     {
@@ -197,7 +197,14 @@ public class XdsSnapshotGapBehaviorTests
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         client.Start(cts.Token);
-        await Task.Delay(1500);
+
+        // Wait on the observable end state (a reconnect) instead of a fixed delay, so a loaded
+        // runner cannot sample the window between the first stream and the reconnect.
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (state.StreamCount < 2 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(100);
+        }
 
         Assert.IsTrue(state.StreamCount >= 2, $"the client should reconnect; streams={state.StreamCount}");
         Assert.IsTrue(state.StreamCount <= 6, $"reconnects must be paced; streams={state.StreamCount}");

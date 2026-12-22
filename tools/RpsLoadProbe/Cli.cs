@@ -6,6 +6,11 @@ internal static class Cli
 {
     public static int Run(string[] args)
     {
+        // Harness self-check, run from CI in seconds. Before argument parsing: it starts its own origin
+        // stand-in and must not inherit a ramp mode or an arm filter from the same command line.
+        if (args.Contains("--self-test"))
+            return SelfTest.Run();
+
         if (args.Length == 0 || args.Contains("-h") || args.Contains("--help"))
         {
             PrintHelp();
@@ -40,11 +45,14 @@ internal static class Cli
         var delayMs = 0;
         var lossPercent = 0.0;
         var earlyResponseAfter = 0;
+        var expectContinue = false;
         var enableWebSocket = false;
         var enableGrpc = false;
         var clientReadChunkBytes = 0;
         var clientReadSleepMs = 0;
         var stopOnSloFail = true;
+        bool? managedStack = null;
+        var tls12 = string.Equals(Environment.GetEnvironmentVariable(TitaniumCliHost.Tls12EnvironmentVariable), "1", StringComparison.Ordinal);
         int? armTimeoutMin = null;
         (int Index, int Count)? armShard = null;
         string? armNameContains = null;
@@ -53,7 +61,14 @@ internal static class Cli
         var printGroups = false;
         var excludeMacOsTls13 = false;
         string? forOs = null;
+        var tier = ComparisonGroup.TierAll;
         string? armGroupKey = null;
+        var compareManagedVsPlatform = false;
+        string? managedCsv = null;
+        string? platformCsv = null;
+        string? nativeCsv = null;
+        string? gateOs = null;
+        string? linuxTransport = Environment.GetEnvironmentVariable(TitaniumCliHost.LinuxTransportEnvironmentVariable);
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -206,6 +221,9 @@ internal static class Cli
                     earlyResponseAfter = int.Parse(RequireValue(args, ref i, "--early-response-after"),
                         CultureInfo.InvariantCulture);
                     break;
+                case "--expect-100-continue":
+                    expectContinue = true;
+                    break;
                 case "--websocket":
                     enableWebSocket = true;
                     break;
@@ -229,6 +247,37 @@ internal static class Cli
                 case "--no-stop-on-slo-fail":
                     stopOnSloFail = false;
                     break;
+                case "--managed-stack":
+                    managedStack = true;
+                    break;
+                case "--platform-stack":
+                    managedStack = false;
+                    break;
+                case "--linux-transport":
+                    linuxTransport = RequireValue(args, ref i, "--linux-transport");
+                    break;
+                case "--client-tls":
+                    if (!TryApplyClientTls(RequireValue(args, ref i, "--client-tls")))
+                        return Fail("--client-tls must be managed or dotnet");
+                    break;
+                case "--compare-managed-vs-platform":
+                    compareManagedVsPlatform = true;
+                    break;
+                case "--managed-csv":
+                    managedCsv = RequireValue(args, ref i, "--managed-csv");
+                    break;
+                case "--platform-csv":
+                    platformCsv = RequireValue(args, ref i, "--platform-csv");
+                    break;
+                case "--native-csv":
+                    nativeCsv = RequireValue(args, ref i, "--native-csv");
+                    break;
+                case "--gate-os":
+                    gateOs = RequireValue(args, ref i, "--gate-os");
+                    break;
+                case "--tls12":
+                    tls12 = true;
+                    break;
                 case "--print-arms":
                     printArms = true;
                     if (command == null)
@@ -246,13 +295,82 @@ internal static class Cli
                 case "--for-os":
                     forOs = RequireValue(args, ref i, "--for-os").Trim();
                     if (forOs.Length == 0)
-                        return Fail("--for-os must name an OS (macos)");
+                        return Fail("--for-os must name an OS (windows, macos, or linux)");
+                    if (!IsKnownForOs(forOs))
+                        return Fail($"--for-os supports only 'windows', 'macos' or 'linux' (got '{forOs}')");
+                    break;
+                case "--tier":
+                    tier = RequireValue(args, ref i, "--tier").Trim();
+                    if (!ComparisonGroup.TryNormalizeTier(tier, out tier))
+                        return Fail($"--tier must be core, exotic or all (got '{tier}')");
                     break;
                 default:
+                    if (args[i].StartsWith("--linux-transport=", StringComparison.Ordinal))
+                    {
+                        linuxTransport = args[i]["--linux-transport=".Length..];
+                        break;
+                    }
+
+                    if (args[i].StartsWith("--client-tls=", StringComparison.Ordinal))
+                    {
+                        if (!TryApplyClientTls(args[i]["--client-tls=".Length..]))
+                            return Fail("--client-tls must be managed or dotnet");
+                        break;
+                    }
+
+                    if (args[i].StartsWith("--tier=", StringComparison.Ordinal))
+                    {
+                        tier = args[i]["--tier=".Length..].Trim();
+                        if (!ComparisonGroup.TryNormalizeTier(tier, out tier))
+                            return Fail($"--tier must be core, exotic or all (got '{tier}')");
+                        break;
+                    }
+
+                    if (args[i].StartsWith("--for-os=", StringComparison.Ordinal))
+                    {
+                        forOs = args[i]["--for-os=".Length..].Trim();
+                        if (forOs.Length == 0 || !IsKnownForOs(forOs))
+                            return Fail($"--for-os supports only 'windows', 'macos' or 'linux' (got '{forOs}')");
+                        break;
+                    }
+
                     ProbeLog.Error($"Unknown argument: {args[i]}");
                     PrintHelp();
                     return 2;
             }
+        }
+
+        // The stack choice reaches the proxy children through the environment: both the library
+        // host and the CLI host read the same variable, and child processes inherit it.
+        // Unset leaves the product default (managed stacks on).
+        if (managedStack is true)
+        {
+            Environment.SetEnvironmentVariable(TitaniumCliHost.ManagedStackEnvironmentVariable, "1");
+        }
+        else if (managedStack is false)
+        {
+            Environment.SetEnvironmentVariable(TitaniumCliHost.ManagedStackEnvironmentVariable, "0");
+        }
+
+        if (tls12)
+        {
+            Environment.SetEnvironmentVariable(TitaniumCliHost.Tls12EnvironmentVariable, "1");
+        }
+
+        LinuxTransportMode? linuxTransportMode = null;
+        if (!string.IsNullOrWhiteSpace(linuxTransport))
+        {
+            if (!Enum.TryParse(linuxTransport.Trim(), ignoreCase: true, out LinuxTransportMode parsed))
+                return Fail("--linux-transport must be Auto, Epoll, IoUring, or NetworkStream");
+            linuxTransportMode = parsed;
+            Environment.SetEnvironmentVariable(
+                TitaniumCliHost.LinuxTransportEnvironmentVariable, parsed.ToString());
+        }
+
+        if (compareManagedVsPlatform)
+        {
+            return ManagedVsPlatformCompare.Run(
+                managedCsv, platformCsv, nativeCsv, gateOs, linuxTransportMode?.ToString());
         }
 
         var workload = new WorkloadOptions
@@ -266,6 +384,7 @@ internal static class Cli
             EarlyResponseAfterBytes = Math.Max(0, earlyResponseAfter),
             IsWebSocket = enableWebSocket,
             IsGrpc = enableGrpc,
+            IsExpectContinue = expectContinue,
             ClientReadChunkBytes = Math.Max(0, clientReadChunkBytes),
             ClientReadSleepMs = Math.Max(0, clientReadSleepMs)
         };
@@ -294,7 +413,7 @@ internal static class Cli
                     originHttpsExtraPorts, nginxPath, haproxyPath, envoyPath, maxCachedConnections, cts.Token, workload),
                 "serve" => RunServe(modeText, nginxPath, haproxyPath, envoyPath, maxCachedConnections, cts.Token, workload),
                 "ramp" => RunRamp(modeText, nginxPath, haproxyPath, envoyPath, resultsDir, concurrency, warmupSec, durationSec,
-                    maxCachedConnections, repeats, workload, stopOnSloFail, armShard, armGroupKey, armNameContains, armNameExcludes, printArms, printGroups, excludeMacOsTls13, forOs, armTimeoutMin, cts.Token),
+                    maxCachedConnections, repeats, workload, stopOnSloFail, armShard, armGroupKey, armNameContains, armNameExcludes, printArms, printGroups, excludeMacOsTls13, forOs, tier, armTimeoutMin, managedStack != false, cts.Token),
                 _ => Fail("Required: --serve | --serve-origin | --serve-proxy | --ramp")
             };
         }
@@ -343,13 +462,16 @@ internal static class Cli
         or ProbeMode.CompareGrpc or ProbeMode.CompareWsH1Tls or ProbeMode.CompareWsH2
         or ProbeMode.CompareSaturation
         or ProbeMode.CompareEditions
+        or ProbeMode.CompareManagedVsPlatform
+        or ProbeMode.CompareCli
         or ProbeMode.ExplicitPoolSweep;
 
     private static int RunRamp(string? modeText, string? nginxPath, string? haproxyPath, string? envoyPath,
         string? resultsDir, List<int> concurrency, int warmupSec, int durationSec, int? maxCachedConnections,
         int repeats, WorkloadOptions workload, bool stopOnSloFail, (int Index, int Count)? armShard,
         string? armGroupKey, string? armNameContains, string? armNameExcludes, bool printArms, bool printGroups,
-        bool excludeMacOsTls13, string? forOs, int? armTimeoutMin, CancellationToken ct)
+        bool excludeMacOsTls13, string? forOs, string tier, int? armTimeoutMin, bool useManagedStack,
+        CancellationToken ct)
     {
         if (modeText == null || !TryParseMode(modeText, out var mode))
             return Fail("Required: --ramp --mode <see --help>");
@@ -374,19 +496,22 @@ internal static class Cli
             ConcurrencySteps = concurrency.Count > 0
                 ? concurrency.ToArray()
                 : [8, 16, 24, 32, 48, 64, 128, 256, 512],
-            Workload = workload
+            Workload = workload,
+            UseManagedStack = useManagedStack,
+            Tier = tier,
+            ForOs = forOs
         };
         if (printGroups)
         {
             // Tab-separated: <group-key>\t<arm-count>. Stdout only; ProbeLog lines start with '['.
             // --for-os macos (or --exclude-macos-tls13) drops the rows that need macOS TCP TLS 1.3
             // (dotnet/runtime#138774) so the suite reuses ComparisonGroup.KeyUsesTcpTls instead of
-            // duplicating wire regexes in PowerShell.
-            var excludeMacTcpTls = excludeMacOsTls13
+            // duplicating wire regexes in PowerShell. --for-os windows / macos on compare-editions
+            // restricts the list to the cross-OS CLI rows the workflow actually dispatches.
+            var excludeMacTcpTls = (excludeMacOsTls13
                 || string.Equals(forOs, "macos", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(forOs, "mac", StringComparison.OrdinalIgnoreCase);
-            if (forOs != null && !excludeMacTcpTls)
-                return Fail($"--for-os supports only 'macos' (got '{forOs}')");
+                || string.Equals(forOs, "mac", StringComparison.OrdinalIgnoreCase))
+                && !EmbeddedLoadGenerator.UseManagedClientTls;
             foreach (var (key, armCount) in RampOrchestrator.ListArmGroups(options, excludeMacTcpTls))
                 Console.WriteLine($"{key}\t{armCount}");
             return 0;
@@ -400,6 +525,35 @@ internal static class Cli
         }
 
         return RampOrchestrator.RunAsync(options, ct).GetAwaiter().GetResult();
+    }
+
+    /// <summary>
+    /// <c>--for-os</c> values understood by the probe. <c>macos</c> additionally implies the
+    /// TCP TLS 1.3 exclusion for <c>--print-groups</c> (dotnet/runtime#138774).
+    /// </summary>
+    private static bool IsKnownForOs(string value) =>
+        value.Equals("windows", StringComparison.OrdinalIgnoreCase)
+        || value.Equals("win", StringComparison.OrdinalIgnoreCase)
+        || value.Equals("macos", StringComparison.OrdinalIgnoreCase)
+        || value.Equals("mac", StringComparison.OrdinalIgnoreCase)
+        || value.Equals("linux", StringComparison.OrdinalIgnoreCase);
+
+    private static bool TryApplyClientTls(string value)
+    {
+        if (value.Equals("managed", StringComparison.OrdinalIgnoreCase))
+        {
+            Environment.SetEnvironmentVariable(EmbeddedLoadGenerator.ClientTlsEnvironmentVariable, "managed");
+            return true;
+        }
+
+        if (value.Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("default", StringComparison.OrdinalIgnoreCase))
+        {
+            Environment.SetEnvironmentVariable(EmbeddedLoadGenerator.ClientTlsEnvironmentVariable, null);
+            return true;
+        }
+
+        return false;
     }
 
     private static int Fail(string message)
@@ -737,6 +891,27 @@ internal static class Cli
             case "compare-editions":
                 mode = ProbeMode.CompareEditions;
                 return true;
+            case "compare-bulk":
+                mode = ProbeMode.CompareBulk;
+                return true;
+            case "compare-sse":
+                mode = ProbeMode.CompareSse;
+                return true;
+            case "compare-headers":
+                mode = ProbeMode.CompareHeaders;
+                return true;
+            case "compare-tunnels":
+                mode = ProbeMode.CompareTunnels;
+                return true;
+            case "compare-scale":
+                mode = ProbeMode.CompareScale;
+                return true;
+            case "compare-managed-vs-platform":
+                mode = ProbeMode.CompareManagedVsPlatform;
+                return true;
+            case "compare-cli":
+                mode = ProbeMode.CompareCli;
+                return true;
             case "twp-cli-reverse-http1":
                 mode = ProbeMode.TwpCliReverseHttp1;
                 return true;
@@ -878,6 +1053,63 @@ internal static class Cli
             case "twp-cli-hotrestart-http1":
                 mode = ProbeMode.TwpCliHotRestartHttp1;
                 return true;
+            case "twp-cli-reverse-http2":
+                mode = ProbeMode.TwpCliReverseHttp2;
+                return true;
+            case "twp-cli-reverse-http3-cleartext":
+                mode = ProbeMode.TwpCliReverseHttp3Cleartext;
+                return true;
+            case "twp-cli-mtls-http1":
+                mode = ProbeMode.TwpCliMutualTlsHttp1;
+                return true;
+            case "twp-cli-jwt-ratelimit-http1":
+                mode = ProbeMode.TwpCliPlusJwtRateLimitHttp1;
+                return true;
+            case "twp-cli-accesslog-json-http1":
+                mode = ProbeMode.TwpCliAccessLogJson;
+                return true;
+            case "connect-tunnel":
+                mode = ProbeMode.ConnectTunnel;
+                return true;
+            case "socks5-tunnel":
+                mode = ProbeMode.Socks5Tunnel;
+                return true;
+            case "masque-connect-udp":
+                mode = ProbeMode.MasqueConnectUdp;
+                return true;
+            case "twp-cli-connect-tunnel":
+                mode = ProbeMode.TwpCliConnectTunnel;
+                return true;
+            case "twp-cli-socks5-tunnel":
+                mode = ProbeMode.TwpCliSocks5Tunnel;
+                return true;
+            case "twp-cli-masque-connect-udp":
+                mode = ProbeMode.TwpCliMasqueConnectUdp;
+                return true;
+            case "socks4-tunnel":
+                mode = ProbeMode.Socks4Tunnel;
+                return true;
+            case "twp-cli-socks4-tunnel":
+                mode = ProbeMode.TwpCliSocks4Tunnel;
+                return true;
+            case "forward-http1":
+                mode = ProbeMode.ForwardHttp1;
+                return true;
+            case "twp-cli-forward-http1":
+                mode = ProbeMode.TwpCliForwardHttp1;
+                return true;
+            case "forward-https":
+                mode = ProbeMode.ForwardHttps;
+                return true;
+            case "twp-cli-forward-https":
+                mode = ProbeMode.TwpCliForwardHttps;
+                return true;
+            case "upstream-chain-http1":
+                mode = ProbeMode.UpstreamChainHttp1;
+                return true;
+            case "twp-cli-upstream-chain-http1":
+                mode = ProbeMode.TwpCliUpstreamChainHttp1;
+                return true;
             case "origin-direct":
                 mode = ProbeMode.OriginDirect;
                 return true;
@@ -1011,6 +1243,18 @@ internal static class Cli
               compare-product-smoke   Gate-arm subset + validate-compare-product-gates (Mac quick check)
               compare-ceiling         TWP vs bare C# vs control arms on H1 / H1 TLS / H2→H1 reverse
               compare-bodies          Heavier reverse GET (64 KiB + 256 KiB) vs control arms
+              compare-bulk            4 MiB download and 4 MiB upload (H1 TLS / H2 / H3) vs control arms
+              compare-sse             Server-sent events: 8 flushed small events vs control arms
+              compare-headers         Realistic 4 KiB request + response header blocks vs control arms
+              compare-tunnels         CONNECT, SOCKS4/5, MASQUE CONNECT-UDP, explicit forward, upstream hop
+              compare-scale           Tier-3 nightly scale/chaos: 2,048-connection mass, abort storm,
+                                      Expect: 100-continue
+              compare-managed-vs-platform
+                                      The three headline reverse wires (H1 TLS, H2 TLS, H3) with no
+                                      peers: run twice, once per stack, and score the pair with
+                                      validate-managed-vs-platform.ps1
+              compare-cli             Standalone reverse wires, library arm beside its `titanium run`
+                                      twin (h1c-h1c, h1tls-h1c, h2tls-h2tls, h3-h1c)
               compare-post            POST 64 KiB request+response reverse vs control arms
               compare-lossy           64 KiB GET under userspace delay/loss vs control arms
               compare-tls-cost        H1 TLS terminate: keep-alive tiny / new-conn tiny / keep-alive 256 KiB
@@ -1055,11 +1299,48 @@ internal static class Cli
               --early-response-after N  Origin starts response after N request bytes (0 = drain-then-write)
               --websocket             Origin /ws echo; client uses ClientWebSocket
               --grpc                  Origin MapGrpcService Echo; client uses Grpc.Net.Client unary
+              --stop-on-slo-fail / --no-stop-on-slo-fail   Default: stop an arm after the first SLO fail
+              --managed-stack         Run on the managed TLS and QUIC stacks (the product default). Library arms set
+                                      both flags before Start; CLI arms pass --managed-stack to `titanium run`.
+              --platform-stack        Spotcheck the platform stacks (SslStream and MsQuic) with the same pool
+                                      caps. Library arms set both flags false before Start; CLI arms pass
+                                      --managed-stack=false. Charts stay on the managed default; publish this
+                                      arm as a Platform/Managed ratio.
+              --client-tls managed|dotnet
+                                      Load-generator TLS. managed uses TitaniumHttpHandler and labels
+                                      the CSV titanium-httpclient, so a macOS peer run can skip the
+                                      platform HTTP stack. Default is dotnet-httpclient.
+                                      TWP_PROBE_CLIENT_TLS=managed selects the same client.
+              --linux-transport MODE  Auto, Epoll, IoUring, or NetworkStream (TWP_RPS_LINUX_TRANSPORT).
+                                      Library arms set ProxyServer.LinuxTransport. CLI arms pass
+                                      --linux-transport. Other operating systems keep the socket stream.
+              --compare-managed-vs-platform
+                                      Score Managed÷Platform CSV ratios (validate-managed-vs-platform.ps1).
+                                      Requires --managed-csv and --platform-csv. Optional --gate-os
+                                      linux|windows|macos, --native-csv for the macOS peer check, and
+                                      --linux-transport to pick the Linux H1 floor (Epoll 1.05, IoUring 1.10).
+              --managed-csv PATH      Default-stack CSV for --compare-managed-vs-platform
+              --platform-csv PATH     --platform-stack CSV for --compare-managed-vs-platform
+              --native-csv PATH       Optional native-peer CSV (macOS quality gates)
+              --gate-os linux|windows|macos
+                                      Operating system whose pass floors to apply. Default: this host.
+              --tls12                 Use TLS 1.2 for the proxy listener and the load generator (TWP_RPS_TLS12=1).
               --print-arms            Resolve arm list (+ optional --arm-shard) and exit (no ramp)
               --print-groups          Print "<group-key>\t<arm-count>" per wiki row for the mode and exit
-              --for-os macos          With --print-groups: omit rows that need macOS TCP TLS 1.3
-                                      (blocked upstream by dotnet/runtime#138774)
+              --tier core|exotic|all  Which comparison-group tier to run (default all). core is the
+                                      headline wiki rows; exotic is the exact complement, so
+                                      core ∪ exotic == all and core ∩ exotic == ∅ for every mode.
+                                      Applied before --arm-shard, so i/n batching always matches
+                                      --print-groups for the same tier.
+              --for-os windows|macos|linux
+                                      Build the cross-OS matrix list for that OS. macos omits rows
+                                      that need macOS TCP TLS 1.3 (dotnet/runtime#138774); windows
+                                      and macos on compare-editions keep only the cross-OS CLI rows
+                                      (edition-cli-h1, edition-cli-tls, edition-route).
               --exclude-macos-tls13   Alias of --for-os macos for --print-groups
+              --self-test             Assert the harness's own decisions (origin TLS version, per-arm TLS
+                                      resumption, window CPU delta, lossy teardown) and exit. Runs in
+                                      seconds from CI; no ramp, no origin, no proxy.
             """);
     }
 }

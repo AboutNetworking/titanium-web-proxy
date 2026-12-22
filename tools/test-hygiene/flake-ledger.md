@@ -32,5 +32,3 @@ Each entry is a row in the table below. Keep it sorted by test name.
 
 | test | owner | expires | root_cause |
 | --- | --- | --- | --- |
-
-_No entries. Every known flake from the 8.0.11 work was fixed at the source rather than deferred._

@@ -7,6 +7,9 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Threading.Tasks;
+using Titanium.Net.Http;
+using Titanium.Web.Proxy.RpsLoadProbe.Support;
 
 namespace Titanium.Web.Proxy.RpsLoadProbe;
 
@@ -39,6 +42,12 @@ internal sealed class LoadRequestOptions
     public Version HttpVersion { get; init; } = System.Net.HttpVersion.Version11;
     public HttpVersionPolicy VersionPolicy { get; init; } = HttpVersionPolicy.RequestVersionOrLower;
     public WorkloadOptions Workload { get; init; } = WorkloadOptions.TinyGet;
+
+    /// <summary>Loopback echo target an opaque tunnel arm connects to through the proxy.</summary>
+    public IPEndPoint? TunnelTarget { get; init; }
+
+    /// <summary>Proxy child PID the scale arms sample for the leak assertion (null when unknown).</summary>
+    public int? SampledProcessId { get; init; }
 }
 
 /// <summary>
@@ -47,6 +56,16 @@ internal sealed class LoadRequestOptions
 /// </summary>
 internal static class EmbeddedLoadGenerator
 {
+    /// <summary>Selects <see cref="TitaniumHttpHandler"/> when the value is <c>managed</c>.</summary>
+    internal const string ClientTlsEnvironmentVariable = "TWP_PROBE_CLIENT_TLS";
+
+    internal const string DotNetGeneratorName = "dotnet-httpclient";
+
+    internal const string ManagedGeneratorName = "titanium-httpclient";
+
+    internal static bool UseManagedClientTls =>
+        string.Equals(Environment.GetEnvironmentVariable(ClientTlsEnvironmentVariable), "managed", StringComparison.OrdinalIgnoreCase);
+
     public static Task WarmupAsync(LoadRequestOptions options, int concurrency, TimeSpan duration,
         CancellationToken cancellationToken) =>
         RunAsync(options, concurrency, duration, collectLatency: false, cancellationToken);
@@ -68,6 +87,10 @@ internal static class EmbeddedLoadGenerator
     private static Task<LoadResult> RunAsync(LoadRequestOptions options, int concurrency,
         TimeSpan duration, bool collectLatency, CancellationToken cancellationToken)
     {
+        if (options.Workload.IsTunnel)
+            return TunnelLoadGenerator.RunAsync(options, concurrency, duration, cancellationToken);
+        if (options.Workload.ScaleShape is ScaleShape.MixedConnections or ScaleShape.ClientAbortStorm)
+            return ScaleLoadGenerator.RunAsync(options, concurrency, duration, collectLatency, cancellationToken);
         if (options.Workload.IsHttp2WebSocket)
             return Http2WebSocketLoadGenerator.RunAsync(options, concurrency, duration, collectLatency,
                 cancellationToken);
@@ -75,7 +98,13 @@ internal static class EmbeddedLoadGenerator
             return WebSocketLoadGenerator.RunAsync(options, concurrency, duration, collectLatency, cancellationToken);
         if (options.Workload.IsGrpc)
             return GrpcLoadGenerator.RunAsync(options.Target ?? throw new InvalidOperationException("gRPC requires Target"),
-                concurrency, duration, cancellationToken);
+                concurrency, duration, cancellationToken, options.Workload);
+        if (options.Workload.IsExpectContinue)
+            return Http1RawLoadGenerator.RunExpectContinueAsync(options, concurrency, duration, collectLatency,
+                cancellationToken);
+        if (options.Workload.IsHttp10Close)
+            return Http1RawLoadGenerator.RunHttp10CloseAsync(options, concurrency, duration, collectLatency,
+                cancellationToken);
 
         var useRawH1 = options.Workload.IsEarlyResponse
                        && options.HttpVersion.Major < 2
@@ -105,7 +134,7 @@ internal static class EmbeddedLoadGenerator
             // opens another socket after the peer stream cap, which is above this ramp, so a
             // shared handler stays on one TCP connection and pins nginx/HAProxy/Envoy to one worker.
             var handler = CreateHandler(options.ExplicitProxyUrl, workload.KeepAlive,
-                pinOneConnection: multiplexed);
+                pinOneConnection: multiplexed, workload);
             clients[c] = new HttpClient(handler)
             {
                 Timeout = TimeSpan.FromSeconds(30),
@@ -153,15 +182,25 @@ internal static class EmbeddedLoadGenerator
                         }
                         if (requestBody != null)
                         {
+                            // A StreamContent can be serialized exactly once. An early-response arm
+                            // makes the origin answer while the body is still going out, and
+                            // SocketsHttpHandler then retries the request on a fresh HTTP/2 stream
+                            // (RST_STREAM before the server saw it) - re-serializing a consumed
+                            // StreamContent throws "The stream was already consumed. It cannot be
+                            // read again." and that surfaced as 10-28% errors on early64k/duplex-h2.
+                            // ReplayableChunkedContent hands out a new reader per attempt instead.
                             request.Content = workload.IsEarlyResponse
-                                ? new StreamContent(new ChunkedReadStream(requestBody, 8 * 1024))
-                                : new ByteArrayContent(requestBody);
+                                ? new ReplayableChunkedContent(requestBody, 8 * 1024)
+                                : workload.IsBulkStream
+                                    ? new ReplayableChunkedContent(requestBody, 64 * 1024)
+                                    : new ByteArrayContent(requestBody);
                         }
 
                         // Prefer headers-first so slow-consumer sleep applies true backpressure.
                         // (H3 previously needed ContentRead because the reverse fast path dropped
                         // large bodies — that is fixed via StreamBodyWriter on ForwardOverTcpFastAsync.)
                         var completion = workload.IsEarlyResponse || workload.IsSlowConsumer
+                                         || workload.IsBulkStream || workload.IsServerSentEvents
                             ? HttpCompletionOption.ResponseHeadersRead
                             : HttpCompletionOption.ResponseContentRead;
                         using var response = await client.SendAsync(request, completion, cts.Token);
@@ -178,7 +217,19 @@ internal static class EmbeddedLoadGenerator
                         if (response.IsSuccessStatusCode)
                             Interlocked.Increment(ref ok);
                         else
+                        {
+                            if (firstError == null)
+                            {
+                                // Diagnostic only (never on a publishable pass): name the status the origin leg returned.
+                                string body = string.Empty;
+                                try { body = await response.Content.ReadAsStringAsync(cts.Token); } catch { /* best effort */ }
+                                if (body.Length > 300) body = body[..300];
+                                firstError = $"non-2xx {(int)response.StatusCode} body={body}";
+                                ProbeLog.Error($"  [http] first error: {firstError}");
+                            }
+
                             Interlocked.Increment(ref errors);
+                        }
 
                         if (requestSw != null)
                         {
@@ -187,6 +238,10 @@ internal static class EmbeddedLoadGenerator
                         }
                     }
                     catch (OperationCanceledException) when (cts.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (HttpRequestException) when (cts.IsCancellationRequested)
                     {
                         break;
                     }
@@ -221,7 +276,7 @@ internal static class EmbeddedLoadGenerator
         var versionHint = string.Join(',', versionHits.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key}:{kv.Value}"));
 
         return new LoadResult(
-            Generator: "dotnet-httpclient",
+            Generator: UseManagedClientTls ? ManagedGeneratorName : DotNetGeneratorName,
             Concurrency: concurrency,
             DurationSeconds: elapsed,
             Ok: ok,
@@ -284,9 +339,75 @@ internal static class EmbeddedLoadGenerator
         throw new ArgumentException("LoadRequestOptions requires Target or Targets.");
     }
 
-    private static SocketsHttpHandler CreateHandler(string? explicitProxyUrl, bool keepAlive,
-        bool pinOneConnection = false)
+    /// <summary>TLS protocols for one arm: TLS 1.2 when the arm asks for it, else the probe default.</summary>
+    internal static SslProtocols ResolveSslProtocols(WorkloadOptions workload) =>
+        workload.IsTls12 ? SslProtocols.Tls12 : TitaniumCliHost.ProbeSslProtocol;
+
+    /// <summary>
+    ///     Whether the client handler may offer a TLS session ticket (PSK) for this arm.
+    /// </summary>
+    /// <remarks>
+    ///     <para>
+    ///         Two new-connection rows sit side by side in <c>compare-tls-cost</c> and must differ in exactly
+    ///         one thing: <c>nc-tiny</c> measures a <b>full</b> handshake, <c>nc-resume</c> measures a
+    ///         <b>resumed</b> one. Both ran with resumption hard-wired on, so the client offered a PSK in
+    ///         both and the second row measured whatever the listener happened to do — on a peer whose
+    ///         session cache is full, the same full handshake as <c>nc-tiny</c>. The row then reported
+    ///         "resumption costs nothing" without ever having resumed.
+    ///     </para>
+    ///     <para>
+    ///         The flag therefore follows the workload: a new-connection arm offers resumption only when
+    ///         the arm is the resumption arm. Keep-alive arms leave it on, because their connections are
+    ///         pooled for minutes and a ticket changes nothing once a session is up — turning it off there
+    ///         would only churn tickets during warmup.
+    ///     </para>
+    ///     <para>
+    ///         It is applied to both client stacks: <see cref="TitaniumHttpHandler.AllowTlsResume"/> on the
+    ///         managed path and <see cref="SslClientAuthenticationOptions.AllowTlsResume"/> on
+    ///         <c>SocketsHttpHandler</c>, so the row measures the same thing whichever one is selected.
+    ///     </para>
+    /// </remarks>
+    internal static bool ResolveAllowTlsResume(WorkloadOptions workload) =>
+        workload.KeepAlive || workload.IsTlsResume;
+
+    private static HttpMessageHandler CreateHandler(string? explicitProxyUrl, bool keepAlive,
+        bool pinOneConnection = false, WorkloadOptions? workload = null)
     {
+        workload ??= WorkloadOptions.TinyGet;
+        var allowTlsResume = ResolveAllowTlsResume(workload);
+        // An mTLS arm must present the probe CA's client certificate, or the listener refuses the
+        // handshake before a single request is counted.
+        X509CertificateCollection? clientCertificates = workload.IsMutualTls
+            ? new X509CertificateCollection { LoopbackCertificateAuthority.ClientCertificate }
+            : null;
+        if (UseManagedClientTls)
+        {
+            var managed = new TitaniumHttpHandler
+            {
+                MaxConnectionsPerServer = pinOneConnection ? 1 : keepAlive ? 256 : 1024,
+                PooledConnectionLifetime = keepAlive ? TimeSpan.FromMinutes(10) : TimeSpan.Zero,
+                PooledConnectionIdleTimeout = keepAlive ? TimeSpan.FromMinutes(2) : TimeSpan.Zero,
+                UseProxy = !string.IsNullOrEmpty(explicitProxyUrl),
+                // The handler owns the session cache, so the arm's resumption choice is set on the handler
+                // as well as on SslOptions: without this the managed client keeps offering a PSK and
+                // nc-tiny measures a resumed handshake too.
+                AllowTlsResume = allowTlsResume,
+                SslOptions = new SslClientAuthenticationOptions
+                {
+                    RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+                    CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                    // A resumed TLS 1.3 handshake is only offered while resumption is allowed, so the
+                    // nc-tiny row (full handshake) and the nc-resume row (resumed handshake) differ.
+                    AllowTlsResume = allowTlsResume,
+                    ClientCertificates = clientCertificates,
+                    EnabledSslProtocols = ResolveSslProtocols(workload)
+                }
+            };
+            if (!string.IsNullOrEmpty(explicitProxyUrl))
+                managed.Proxy = new WebProxy(explicitProxyUrl);
+            return managed;
+        }
+
         var handler = new SocketsHttpHandler
         {
             MaxConnectionsPerServer = pinOneConnection ? 1 : keepAlive ? 256 : 1024,
@@ -302,7 +423,11 @@ internal static class EmbeddedLoadGenerator
                 RemoteCertificateValidationCallback = static (_, _, _, _) => true,
                 // Avoid OCSP/CRL round-trips on every new-connection TLS request (Darwin especially).
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
-                EnabledSslProtocols = SslProtocols.Tls13
+                // New-connection arms must be allowed to offer a resumption PSK, otherwise the
+                // h1tls-h1c-nc-resume row would silently measure the same handshake as nc-tiny.
+                AllowTlsResume = true,
+                ClientCertificates = clientCertificates,
+                EnabledSslProtocols = ResolveSslProtocols(workload)
             }
         };
 
@@ -332,6 +457,48 @@ internal static class EmbeddedLoadGenerator
         if (sorted.Length == 0) return 0;
         var index = (int)Math.Clamp(Math.Ceiling(p * sorted.Length) - 1, 0, sorted.Length - 1);
         return sorted[index];
+    }
+}
+
+/// <summary>
+///     Request body that can be serialized more than once, unlike <see cref="StreamContent" />.
+///     <para>
+///         <see cref="System.Net.Http.StreamContent" /> consumes its stream on the first
+///         <c>SerializeToStreamAsync</c> and throws <c>"The stream was already consumed. It cannot be
+///         read again."</c> on the second. That second call is legitimate: an early-response arm makes
+///         the origin answer while the body is still being written, and
+///         <c>SocketsHttpHandler</c> retries such a request on a fresh HTTP/2 stream when the origin
+///         reset it before processing. A per-attempt reader keeps the streaming overlap (small chunk
+///         writes) while making the retry legal, which is what took <c>early64k</c> and
+///         <c>duplex-h2</c> from 10-28% errors to zero.
+///     </para>
+/// </summary>
+internal sealed class ReplayableChunkedContent : HttpContent
+{
+    private readonly byte[] data;
+    private readonly int chunkSize;
+
+    public ReplayableChunkedContent(byte[] data, int chunkSize)
+    {
+        this.data = data;
+        this.chunkSize = Math.Max(1, chunkSize);
+    }
+
+    protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+    {
+        using var source = new ChunkedReadStream(data, chunkSize);
+        await source.CopyToAsync(stream).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Unknown length on purpose: the previous <see cref="StreamContent" /> over a non-seekable
+    ///     <see cref="ChunkedReadStream" /> could not report one either, so the arm keeps its streamed
+    ///     (no pre-declared length) request shape.
+    /// </summary>
+    protected override bool TryComputeLength(out long length)
+    {
+        length = 0;
+        return false;
     }
 }
 
@@ -401,6 +568,7 @@ internal sealed class ThrottledSink : Stream
     }
 
     public long BytesWritten { get; private set; }
+
     public override bool CanRead => false;
     public override bool CanSeek => false;
     public override bool CanWrite => true;
@@ -477,7 +645,8 @@ internal static class Http1OverlapLoadGenerator
                         {
                             if (connection == null || !workload.KeepAlive || !connection.Matches(target))
                             {
-                                connection?.Dispose();
+                                if (connection != null)
+                                    await connection.DisposeAsync();
                                 connection = await Connection.OpenAsync(target, cts.Token);
                             }
 
@@ -510,14 +679,16 @@ internal static class Http1OverlapLoadGenerator
                                 latencies!.Add(requestSw.Elapsed.TotalMilliseconds);
                             }
 
-                            connection?.Dispose();
+                            if (connection != null)
+                                await connection.DisposeAsync();
                             connection = null;
                         }
                     }
                 }
                 finally
                 {
-                    connection?.Dispose();
+                    if (connection != null)
+                        await connection.DisposeAsync();
                 }
             }, CancellationToken.None);
         }
@@ -543,20 +714,28 @@ internal static class Http1OverlapLoadGenerator
             NegotiatedVersionHint: "1.1");
     }
 
-    private sealed class Connection : IDisposable
+    internal sealed class Connection : IDisposable, IAsyncDisposable
     {
-        private readonly TcpClient tcp;
+        private readonly TcpClient? tcp;
         private readonly Stream stream;
         private readonly string hostKey;
         private readonly byte[] readBuffer = new byte[64 * 1024];
+        private readonly CancellationTokenSource readCts = new();
+        private Task? pendingRead;
         private int readLen;
         private int readPos;
+        private int disposed;
 
-        private Connection(TcpClient tcp, Stream stream, string hostKey)
+        private Connection(TcpClient? tcp, Stream stream, string hostKey)
         {
             this.tcp = tcp;
             this.stream = stream;
             this.hostKey = hostKey;
+        }
+
+        internal Connection(Stream stream)
+            : this(tcp: null, stream, hostKey: string.Empty)
+        {
         }
 
         public static async Task<Connection> OpenAsync(Uri target, CancellationToken cancellationToken)
@@ -574,7 +753,7 @@ internal static class Http1OverlapLoadGenerator
                 await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
                 {
                     TargetHost = host,
-                    EnabledSslProtocols = SslProtocols.Tls13,
+                    EnabledSslProtocols = TitaniumCliHost.ProbeSslProtocol,
                     RemoteCertificateValidationCallback = static (_, _, _, _) => true
                 }, cancellationToken);
                 stream = ssl;
@@ -610,15 +789,53 @@ internal static class Http1OverlapLoadGenerator
                 writeRest = stream.WriteAsync(requestBody.AsMemory(first), cancellationToken).AsTask();
             }
 
-            var status = await ReadStatusAndDrainAsync(cancellationToken);
-            await writeRest;
+            int status;
+            try
+            {
+                status = await ReadStatusAndDrainAsync(cancellationToken);
+            }
+            finally
+            {
+                // Await the in-flight body write even when the read throws, so the SslStream is
+                // never disposed while a write is still pending (macOS Network.framework native
+                // completion callback dereferences freed memory if the stream is torn down early).
+                await writeRest;
+            }
+
+            if (status < 0)
+                throw new EndOfStreamException("EOF before HTTP headers.");
             if (status is < 200 or >= 300)
                 throw new InvalidOperationException("non-2xx status=" + status);
         }
 
-        private async Task<int> ReadStatusAndDrainAsync(CancellationToken cancellationToken)
+        private async ValueTask<int> ReadAsyncOrEofAsync(Stream stream, Memory<byte> buffer, CancellationToken ct)
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, readCts.Token);
+            var readTask = stream.ReadAsync(buffer, linked.Token).AsTask();
+            pendingRead = readTask;
+            try
+            {
+                return await readTask.ConfigureAwait(false);
+            }
+            catch (EndOfStreamException)
+            {
+                await Task.Yield();
+                return 0; // treat as EOF
+            }
+            catch (OperationCanceledException)
+            {
+                // Yield off the native completion callback thread so the SslStream's
+                // Network.framework read fully unwinds before the caller disposes it.
+                await Task.Yield();
+                throw;
+            }
+        }
+
+        internal async Task<int> ReadStatusAndDrainAsync(CancellationToken cancellationToken)
         {
             var header = await ReadUntilHeadersAsync(cancellationToken);
+            if (header is null)
+                return -1;
             var status = 0;
             var firstLineEnd = header.IndexOf("\r\n", StringComparison.Ordinal);
             var firstLine = firstLineEnd < 0 ? header : header[..firstLineEnd];
@@ -641,7 +858,7 @@ internal static class Http1OverlapLoadGenerator
             {
                 if (readPos >= readLen)
                 {
-                    readLen = await stream.ReadAsync(readBuffer, cancellationToken);
+                    readLen = await ReadAsyncOrEofAsync(stream, readBuffer, cancellationToken);
                     readPos = 0;
                     if (readLen == 0)
                         break;
@@ -655,17 +872,25 @@ internal static class Http1OverlapLoadGenerator
             return status;
         }
 
-        private async Task<string> ReadUntilHeadersAsync(CancellationToken cancellationToken)
+        internal async Task<string?> ReadUntilHeadersAsync(CancellationToken cancellationToken)
         {
             var acc = new MemoryStream();
             while (true)
             {
                 if (readPos >= readLen)
                 {
-                    readLen = await stream.ReadAsync(readBuffer, cancellationToken);
+                    readLen = await ReadAsyncOrEofAsync(stream, readBuffer, cancellationToken);
                     readPos = 0;
                     if (readLen == 0)
-                        throw new EndOfStreamException("EOF before HTTP headers.");
+                    {
+                        // The peer closed the connection before sending a response head. Do not throw
+                        // from the SslStream read continuation: on macOS Network.framework that
+                        // continuation runs inside the native completion callback, and an exception
+                        // there aborts the process (dotnet/runtime#138774). Yield off the callback
+                        // thread and report EOF as a normal "no headers" result.
+                        await Task.Yield();
+                        return null;
+                    }
                 }
 
                 acc.Write(readBuffer, readPos, readLen - readPos);
@@ -689,6 +914,7 @@ internal static class Http1OverlapLoadGenerator
                     readPos = 0;
                 }
 
+                _ = consumed;
                 return Encoding.ASCII.GetString(bytes, 0, sep);
             }
         }
@@ -707,8 +933,45 @@ internal static class Http1OverlapLoadGenerator
 
         public void Dispose()
         {
-            try { stream.Dispose(); } catch { /* ignore */ }
-            try { tcp.Dispose(); } catch { /* ignore */ }
+            if (Interlocked.Exchange(ref disposed, 1) != 0)
+                return;
+
+            // Close the underlying TCP socket first so the native receive completes with an error
+            // and its completion callback unwinds. On macOS Network.framework, cancelling the read
+            // via CancellationToken completes the managed task without waiting for the native
+            // nw_connection_receive callback to unwind, so we deliberately do NOT dispose the
+            // SslStream here: disposing it would free SafeDeleteNwContext while the native callback
+            // is still pending and dereference freed memory (aborts the process). Leave the
+            // SslStream for GC finalization instead.
+            try { tcp?.Dispose(); } catch { /* ignore */ }
+            readCts.Cancel();
+            try { pendingRead?.GetAwaiter().GetResult(); } catch { /* ignore */ }
+            readCts.Dispose();
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0)
+                return;
+
+            // Close the underlying TCP socket first so the native receive completes with an error
+            // and its completion callback unwinds. On macOS Network.framework, cancelling the read
+            // via CancellationToken completes the managed task without waiting for the native
+            // nw_connection_receive callback to unwind, so we deliberately do NOT dispose the
+            // SslStream here: disposing it would free SafeDeleteNwContext while the native callback
+            // is still pending and dereference freed memory (aborts the process). Leave the
+            // SslStream for GC finalization instead.
+            try { tcp?.Dispose(); } catch { /* ignore */ }
+
+            // Cancel any in-flight read and await it before returning.
+            readCts.Cancel();
+            var pending = pendingRead;
+            if (pending != null)
+            {
+                try { await pending.ConfigureAwait(false); } catch { /* ignore */ }
+            }
+
+            readCts.Dispose();
         }
     }
 }

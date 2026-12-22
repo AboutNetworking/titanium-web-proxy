@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -9,10 +9,12 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using System.Security.Authentication.ExtendedProtection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Titanium.Tls;
 using Titanium.Web.Proxy.Diagnostics;
 using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Exceptions;
@@ -21,6 +23,9 @@ using Titanium.Web.Proxy.Helpers;
 using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Upstream;
+using Titanium.Web.Proxy.Network.Auth;
+using Titanium.Web.Proxy.Network.Socks;
 using Titanium.Web.Proxy.Options;
 using Titanium.Web.Proxy.ProxySocket;
 
@@ -29,7 +34,7 @@ namespace Titanium.Web.Proxy.Network.Tcp;
 /// <summary>
 ///     A class that manages Tcp Connection to server used by this proxy server.
 /// </summary>
-internal class TcpConnectionFactory : IDisposable
+internal partial class TcpConnectionFactory : IDisposable
 {
 
     /// <summary>
@@ -48,8 +53,8 @@ internal class TcpConnectionFactory : IDisposable
 
     private static readonly string[] UpstreamProxyAuthenticationSchemes = { "Negotiate", "NTLM", "Kerberos" };
 
-    // Tcp server connection pool cache
-    private readonly ConcurrentDictionary<string, ConcurrentQueue<TcpServerConnection>> cache = new();
+    // Tcp server connection pool. Hot rent and release touch only the per-key bucket.
+    private readonly ConcurrentDictionary<string, ConnectionBucket> cache = new();
 
     // Present only for pool keys whose cluster set MaxConnectionsPerServer.
     private readonly ConcurrentDictionary<string, ConnectionBudget> budgets = new();
@@ -82,27 +87,16 @@ internal class TcpConnectionFactory : IDisposable
     private readonly ConcurrentBag<TcpServerConnection> disposalBag = new();
 
     /// <summary>
-    ///     Guards <see cref="cache" /> against the rare, whole-pool operations (<see cref="ClearPools" />,
-    ///     <see cref="Dispose(bool)" />) that must see a consistent snapshot of every queue at once,
-    ///     without forcing every per-request <see cref="Release(TcpServerConnection?,bool)" /> - by far
-    ///     the hottest path through this type - to serialize behind a single process-wide semaphore
-    ///     regardless of destination.
-    ///     <para>
-    ///         <see cref="Release(TcpServerConnection?,bool)" /> and the periodic per-key trim in
-    ///         <see cref="ClearOutdatedConnections" /> take the <em>read</em> side: any number of them run
-    ///         concurrently, for the same or different destinations, contending only on the
-    ///         destination-scoped <c>lock (queue)</c> already used for that destination's own
-    ///         <see cref="ConcurrentQueue{T}" /> (unchanged from before this lock was introduced - that
-    ///         part was already sharded by cache key). <see cref="ClearPools" /> and
-    ///         <see cref="Dispose(bool)" /> take the <em>write</em> side, which is exclusive with every
-    ///         reader, so a connection cannot be handed back into a queue this type is simultaneously
-    ///         draining and about to make unreachable via <c>cache.Clear()</c> - the leak a naive removal
-    ///         of the shared lock would reintroduce.
-    ///     </para>
+    ///     Guards bucket creation and removal. Hot rent and release do not take it.
+    ///     <see cref="ClearPools" /> and <see cref="Dispose(bool)" /> take the write side, mark every
+    ///     bucket removed, and drain it. A release that loses that race sees
+    ///     <see cref="ConnectionBucket.IsRemoved" /> after the push and pulls the socket back out.
     /// </summary>
     private readonly ReaderWriterLockSlim poolLock = new(LockRecursionPolicy.NoRecursion);
 
-    private bool disposed;
+    private volatile bool _shuttingDown;
+
+    private volatile bool disposed;
 
     private volatile bool runCleanUpTask = true;
 
@@ -142,22 +136,14 @@ internal class TcpConnectionFactory : IDisposable
         try
         {
             poolLock.EnterWriteLock();
-
-            foreach (var queue in cache.Select(x => x.Value).ToList())
-                while (!queue.IsEmpty)
-                    if (queue.TryDequeue(out var connection))
-                        disposalBag.Add(connection);
-
-            cache.Clear();
+            DrainAndClearBuckets();
         }
         finally
         {
             poolLock.ExitWriteLock();
         }
 
-        while (!disposalBag.IsEmpty)
-            if (disposalBag.TryTake(out var connection))
-                connection?.Dispose();
+        DrainDisposalBag();
     }
 
     internal static string GetConnectionCacheKey(string remoteHostName, int remotePort, // NOSONAR S107 -- Parameters define the connection identity and are kept explicit to avoid risky call-site churn.
@@ -297,6 +283,26 @@ internal class TcpConnectionFactory : IDisposable
     }
 
     /// <summary>
+    ///     True when this failed attempt used the failover plan's current candidate and another candidate
+    ///     remains. Guards against advancing the plan for an attempt that was already a retry of a later
+    ///     candidate, which would otherwise skip entries.
+    /// </summary>
+    /// <param name="failover">The plan recorded by system upstream discovery.</param>
+    /// <param name="attempted">The upstream this attempt used, or <see langword="null" /> for DIRECT.</param>
+    /// <returns><see langword="true" /> when the caller should retry with the next candidate.</returns>
+    internal static bool HasRemainingFailoverCandidate(UpstreamFailoverState failover, IExternalProxy? attempted)
+    {
+        ArgumentNullException.ThrowIfNull(failover);
+        if (!failover.HasNext) return false;
+
+        var current = failover.Current;
+        if (current.IsDirect) return attempted is null;
+        return attempted is not null &&
+               current.Port == attempted.Port &&
+               string.Equals(current.HostName, attempted.HostName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
     ///     Checks that a pooled connection's negotiated ALPN protocol is acceptable for a request
     ///     that asked for the given protocols. Prevents e.g. reusing an HTTP/1.1-negotiated connection
     ///     (that was created while requesting HTTP/2) for a request that requires HTTP/2.
@@ -380,6 +386,11 @@ internal class TcpConnectionFactory : IDisposable
     {
         if (session.UpstreamConnectHost is { Length: > 0 } routedHost)
             return (routedHost, session.UpstreamConnectPort);
+
+        // A NAT-redirected listener's original destination names the real origin, so it outranks a static
+        // forward target (which exists only as the fallback for a listener that has no resolver).
+        if (session.ClientConnection.OriginalDestination is { } original)
+            return (original.HostName, original.Port);
 
         if (session.ProxyEndPoint is TransparentBaseProxyEndPoint transparentEndPoint
             && !string.IsNullOrEmpty(transparentEndPoint.ForwardHost))
@@ -501,6 +512,16 @@ internal class TcpConnectionFactory : IDisposable
         // fail on macOS SecureTransport (no TLS 1.3 client). Inbound/outbound are independent
         // handshakes (H3→H1, H2→H1, etc.). CreateServerConnection resolves the mask below.
         var sslProtocol = SslProtocols.None;
+
+        // A host known to authenticate with NTLM/Negotiate cannot complete a connection-bound handshake on
+        // an HTTP/2 stream (RFC 7540 §9.1.2), so offer only http/1.1 up front instead of letting every
+        // request fail on an h2 stream first. Forcing the ALPN also invalidates a precomputed pool key,
+        // which was built from the unforced protocol list.
+        if (TryForceHttp11ForWinAuthHost(proxyServer, remoteHostName, isHttps))
+        {
+            applicationProtocols = SslExtensions.Http11ProtocolAsList;
+            precomputedCacheKey = null;
+        }
 
         IPEndPoint? resolvedV4 = upStreamEndPointIPv4;
         IPEndPoint? resolvedV6 = upStreamEndPointIPv6;
@@ -790,38 +811,18 @@ internal class TcpConnectionFactory : IDisposable
     /// </summary>
     private bool TryEvictOneIdle(string cacheKey)
     {
-        if (!cache.TryGetValue(cacheKey, out var queue))
+        if (!cache.TryGetValue(cacheKey, out var bucket) || bucket.IsRemoved)
         {
             return false;
         }
 
-        poolLock.EnterReadLock();
-        try
+        if (!bucket.TryPop(out var idle) || idle == null)
         {
-            lock (queue)
-            {
-                if (!cache.TryGetValue(cacheKey, out var current) || current != queue)
-                {
-                    return false;
-                }
-
-                if (!queue.TryDequeue(out var idle))
-                {
-                    return false;
-                }
-
-                if (idle.TryScheduleDisposal())
-                {
-                    disposalBag.Add(idle);
-                }
-
-                return true;
-            }
+            return false;
         }
-        finally
-        {
-            poolLock.ExitReadLock();
-        }
+
+        ScheduleDisposal(idle);
+        return true;
     }
 
     /// <summary>
@@ -831,48 +832,186 @@ internal class TcpConnectionFactory : IDisposable
         List<SslApplicationProtocol>? applicationProtocols, out TcpServerConnection? connection)
         => TryRentFromPool(proxyServer, cacheKey, noCache: false, applicationProtocols, out connection);
 
-    private bool TryRentFromPool(ProxyServer proxyServer, string cacheKey, bool noCache, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+    private bool TryRentFromPool(ProxyServer proxyServer, string cacheKey, bool noCache,
         List<SslApplicationProtocol>? applicationProtocols, out TcpServerConnection? connection)
     {
         connection = null;
         if (!proxyServer.EnableConnectionPool || noCache ||
-            !cache.TryGetValue(cacheKey, out var existingConnections))
-            return false;
-
-        // Keep lock(queue) aligned with Release: lock-free TryDequeue raced ClearOutdated /
-        // Release trimming and produced noisy MITM dips (cool 3-rep median fell to ~0.85).
-        lock (existingConnections)
+            !cache.TryGetValue(cacheKey, out var bucket) || bucket.IsRemoved)
         {
-            var now = DateTime.UtcNow;
-            var cutOff = now.AddSeconds(-proxyServer.ConnectionTimeOutSeconds + 3);
-            // Hot reverse keep-alive: sockets returned within the last 2s almost never die
-            // between Release and the next rent. Skip the non-blocking Send(0) poll — a
-            // per-request syscall on every H3→H1 / h2c→H1 pool hit at CI c=32/64.
-            var skipPollAfter = now.AddSeconds(-2);
-            while (!existingConnections.IsEmpty)
+            return false;
+        }
+
+        return TryRentFromBucket(proxyServer, bucket, applicationProtocols, out connection);
+    }
+
+    /// <summary>Pops one usable socket from a bucket the caller already resolved.</summary>
+    internal bool TryRentFromBucket(ProxyServer proxyServer, ConnectionBucket bucket,
+        List<SslApplicationProtocol>? applicationProtocols, out TcpServerConnection? connection)
+    {
+        connection = null;
+        if (!proxyServer.EnableConnectionPool || bucket.IsRemoved)
+        {
+            return false;
+        }
+
+        long now = Environment.TickCount64;
+        while (bucket.TryPop(out var recentConnection) && recentConnection != null)
+        {
+            if (!AcceptPooled(proxyServer, recentConnection, applicationProtocols, now))
             {
-                if (existingConnections.TryDequeue(out var recentConnection))
-                {
-                    var recentlyUsed = recentConnection.LastAccess > skipPollAfter;
-                    if (recentConnection.LastAccess > cutOff
-                        && (recentlyUsed || recentConnection.TcpSocket.IsGoodConnection())
-                        && IsNegotiatedProtocolCompatible(recentConnection, applicationProtocols))
-                    {
-                        if (!recentConnection.TryEnterLease())
-                            continue;
-
-                        ProxyMetrics.PoolReused();
-                        connection = recentConnection;
-                        return true;
-                    }
-
-                    if (recentConnection.TryScheduleDisposal())
-                        disposalBag.Add(recentConnection);
-                }
+                continue;
             }
+
+            RememberBucket(recentConnection, bucket);
+            ProxyMetrics.PoolReused();
+            connection = recentConnection;
+            return true;
         }
 
         return false;
+    }
+
+    private static ConnectionBucket RememberBucket(TcpServerConnection connection, ConnectionBucket bucket)
+    {
+        var current = connection.PoolBucket;
+        if (current == null || current.IsRemoved)
+        {
+            connection.PoolBucket = bucket;
+        }
+
+        return bucket;
+    }
+
+    /// <summary>
+    ///     Opens an origin socket without a <see cref="SessionEventArgs" />.
+    ///     A cached key skips the cache-key builder. Pool hits return before any connect.
+    /// </summary>
+    internal async Task<TcpServerConnection?> GetServerConnection(
+        ProxyServer proxyServer,
+        string remoteHostName,
+        int remotePort,
+        bool isHttps,
+        List<SslApplicationProtocol>? applicationProtocols,
+        IPEndPoint? upStreamEndPoint,
+        IExternalProxy? externalProxy,
+        CancellationToken cancellationToken,
+        string? connectHost,
+        int? connectPort,
+        string? precomputedCacheKey)
+    {
+        string cacheKey;
+        IExternalProxy? effective = externalProxy;
+        if (precomputedCacheKey != null)
+        {
+            cacheKey = precomputedCacheKey;
+        }
+        else
+        {
+            effective = GetEffectiveUpstreamProxy(externalProxy, remoteHostName, remotePort);
+            cacheKey = GetConnectionCacheKey(remoteHostName, remotePort, isHttps, applicationProtocols,
+                upStreamEndPoint, effective, connectHost, connectPort,
+                proxyServer.UpStreamEndPointIPv4, proxyServer.UpStreamEndPointIPv6);
+        }
+
+        if (TryRentFromPool(proxyServer, cacheKey, noCache: false, applicationProtocols, out var pooled))
+        {
+            return pooled;
+        }
+
+        return await CreateServerConnection(remoteHostName, remotePort, HttpHeader.Version11, isHttps, SslProtocols.None,
+            applicationProtocols, false, proxyServer, null, upStreamEndPoint, effective, cacheKey,
+            false, cancellationToken, connectHost, connectPort,
+            proxyServer.UpStreamEndPointIPv4, proxyServer.UpStreamEndPointIPv6);
+    }
+
+    /// <summary>
+    ///     Opens a fresh origin TLS connection for the inline origin-TLS WebSocket leg. The managed stack is mandatory
+    ///     because the inline reactor detaches the traffic keys, and the connection is never rented from the pool
+    ///     because it becomes a dedicated tunnel. The handshake runs off the shard thread.
+    /// </summary>
+    internal async Task<TcpServerConnection?> GetServerConnectionForInlineOriginTls(
+        ProxyServer proxyServer,
+        string remoteHostName,
+        int remotePort,
+        ProxyEndPoint endPoint,
+        CancellationToken cancellationToken)
+    {
+        var applicationProtocols = SslExtensions.Http11ProtocolAsList;
+        var effective = GetEffectiveUpstreamProxy(null, remoteHostName, remotePort);
+        var cacheKey = GetConnectionCacheKey(remoteHostName, remotePort, true, applicationProtocols,
+            proxyServer.UpStreamEndPoint, effective, null, null,
+            proxyServer.UpStreamEndPointIPv4, proxyServer.UpStreamEndPointIPv6);
+
+        // A null session skips ServerCertificateValidationCallback, so an untrusted origin would fail the
+        // handshake. Build a lightweight session stub when a callback is registered so the same validation
+        // policy the session path applies runs for the inline origin-TLS dial.
+        if (proxyServer.HasServerCertificateValidationCallback || proxyServer.HasClientCertificateSelectionCallback)
+        {
+            var stub = new CancellationTokenSource();
+            var clientConnection = new InlineOriginSessionClientConnection(proxyServer);
+            var placeholder = new HttpClientStream(proxyServer, clientConnection, Stream.Null, proxyServer.BufferPool,
+                CancellationToken.None, rentReadBuffer: false);
+            var session = new SessionEventArgs(proxyServer, endPoint, placeholder, null, stub) { IsFastPath = true };
+            try
+            {
+                return await CreateServerConnection(remoteHostName, remotePort, HttpHeader.Version11, true,
+                    SslProtocols.None, applicationProtocols, false, proxyServer, session,
+                    proxyServer.UpStreamEndPoint, effective, cacheKey, false, cancellationToken, null, null,
+                    proxyServer.UpStreamEndPointIPv4, proxyServer.UpStreamEndPointIPv6).ConfigureAwait(false);
+            }
+            finally
+            {
+                session.Dispose();
+                stub.Dispose();
+                await placeholder.DisposeAsync().ConfigureAwait(false);
+                clientConnection.Dispose();
+            }
+        }
+
+        return await CreateServerConnection(remoteHostName, remotePort, HttpHeader.Version11, true, SslProtocols.None,
+            applicationProtocols, false, proxyServer, null, proxyServer.UpStreamEndPoint, effective, cacheKey,
+            false, cancellationToken, null, null,
+            proxyServer.UpStreamEndPointIPv4, proxyServer.UpStreamEndPointIPv6).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Socket-less client connection used only to carry a session stub through origin certificate validation for
+    ///     the inline origin-TLS dial. It is not counted in the TCP client connection total.
+    /// </summary>
+    private sealed class InlineOriginSessionClientConnection : TcpClientConnection
+    {
+        internal InlineOriginSessionClientConnection(ProxyServer proxyServer)
+            : base(proxyServer, new IPEndPoint(IPAddress.Loopback, 0), new IPEndPoint(IPAddress.Loopback, 0),
+                trackClientConnectionCount: false)
+        {
+        }
+    }
+
+    /// <summary>
+    /// Hot keep-alive sockets returned within 2s skip the non-blocking poll.
+    /// A failed lease means another renter already owns the socket; do not dispose it.
+    /// </summary>
+    private bool AcceptPooled(ProxyServer proxyServer, TcpServerConnection recentConnection,
+        List<SslApplicationProtocol>? applicationProtocols, long now)
+    {
+        if (recentConnection.IsDisposalScheduled)
+        {
+            return false;
+        }
+
+        long freshAfter = now - ((proxyServer.ConnectionTimeOutSeconds - 3L) * 1000L);
+        bool recentlyUsed = recentConnection.LastAccessTick64 > now - 2000L;
+        bool usable = recentConnection.LastAccessTick64 > freshAfter
+            && (recentlyUsed || recentConnection.TcpSocket.IsGoodConnection())
+            && IsNegotiatedProtocolCompatible(recentConnection, applicationProtocols);
+        if (!usable)
+        {
+            ScheduleDisposal(recentConnection);
+            return false;
+        }
+
+        return recentConnection.TryEnterLease();
     }
 
     /// <summary>
@@ -896,7 +1035,7 @@ internal class TcpConnectionFactory : IDisposable
     private async Task<TcpServerConnection?> CreateServerConnection(string remoteHostName, int remotePort, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
         Version httpVersion, bool isHttps, SslProtocols sslProtocol, List<SslApplicationProtocol>? applicationProtocols,
         bool isConnect,
-        ProxyServer proxyServer, SessionEventArgsBase sessionArgs, IPEndPoint? upStreamEndPoint,
+        ProxyServer proxyServer, SessionEventArgsBase? sessionArgs, IPEndPoint? upStreamEndPoint,
         IExternalProxy? externalProxy, string cacheKey,
         bool prefetch, CancellationToken cancellationToken,
         string? connectHost = null, int? connectPort = null,
@@ -919,8 +1058,24 @@ internal class TcpConnectionFactory : IDisposable
         if (externalProxy != null &&
             Server.ProxyEndPoints.Any(x => x.Port == externalProxy.Port && x.Listener != null) &&
             NetworkHelper.IsLocalIpAddress(externalProxy.HostName))
-            throw new InvalidOperationException(
-                $"A client is making HTTP request via external proxy to one of the listening ports of this proxy {remoteHostName}:{remotePort}");
+        {
+            // A system/PAC-resolved upstream can legitimately name this very listener (the Inspector is
+            // the system proxy, so discovery reads back its own entry). That is a configuration loop,
+            // not a client mistake: fall back to DIRECT - the failover plan's terminal candidate -
+            // instead of throwing on every request.
+            if (sessionArgs?.Extras?.UpstreamFailover is not null)
+            {
+                ProxyDiagnostics.ReportTrace(proxyServer.Logger,
+                    $"Skipping self-referential upstream proxy {externalProxy.HostName}:{externalProxy.Port} " +
+                    "resolved from system proxy discovery; falling back to a direct connection.");
+                externalProxy = null;
+            }
+            else
+            {
+                throw new InvalidOperationException(
+                    $"A client is making HTTP request via external proxy to one of the listening ports of this proxy {remoteHostName}:{remotePort}");
+            }
+        }
 
         // Prefer an explicit outbound override; otherwise SupportedSslProtocols (default Tls12|Tls13).
         // Do not mirror the inbound client handshake — see GetServerConnection.
@@ -931,7 +1086,7 @@ internal class TcpConnectionFactory : IDisposable
 
         // Fail closed: a configured client certificate or CA file that cannot be used must never fall back to the machine
         // store or an anonymous handshake. The reverse-proxy path answers this as 502 (AuthenticationException).
-        if (isHttps && UpstreamTlsMaterial.For(sessionArgs.UpstreamHttpClient) is { Error: not null } faultedTls)
+        if (isHttps && sessionArgs != null && UpstreamTlsMaterial.For(sessionArgs.UpstreamHttpClient) is { Error: not null } faultedTls)
         {
             if (faultedTls.TryClaimErrorLog())
                 ProxyLog.UpstreamTlsMaterialFaulted(proxyServer.Logger, faultedTls.Error);
@@ -960,23 +1115,30 @@ internal class TcpConnectionFactory : IDisposable
         var upstreamProxyWinAuthenticated = false;
         var usedClientCertificate = false;
 
+        // Extended protection (EPA/CBT) needs the origin TLS endpoint binding. The handshake is remembered
+        // here and read once the connection is fully established, so a failed or retried attempt never
+        // holds a platform handle it would have to release on every exit path.
+        SslStream? originSslStream = null;
+
         var retry = true;
+        var legacyCipherFallback = false;
         var enabledSslProtocols = sslProtocol;
 
-        // Populated once (if enabled) and shared across a TLS-downgrade retry (see the `goto retry;` below,
-        // which re-runs DNS/TCP-connect from scratch): every Mark* call just overwrites with the current
-        // instant, so the final values always reflect the attempt that actually succeeded.
+        // Populated once (if enabled) and shared across a TLS-downgrade retry, which re-runs DNS and
+        // TCP connect from scratch: every Mark* call just overwrites with the current instant, so the
+        // final values always reflect the attempt that actually succeeded.
         var timing = proxyServer.EnableRequestTimingCapture ? new UpstreamConnectionTiming(DateTime.UtcNow) : null;
         IPEndPoint? boundEndPoint = null;
 
-        // Capture before the retry label: nullable flow analysis treats sessionArgs as maybe-null
-        // across goto retry combined with later sessionArgs?. / sessionArgs != null checks.
-        var sessionHttpClient = sessionArgs.HttpClient;
+        // Captured before the retry loop: nullable flow analysis treats sessionArgs as maybe-null
+        // across a restarted attempt combined with later sessionArgs?. / sessionArgs != null checks.
+        var sessionHttpClient = sessionArgs?.HttpClient;
 
-        retry:
+        while (true)
+        {
         try
         {
-            var socks = externalProxy != null && externalProxy.ProxyType != ExternalProxyType.Http;
+            var socks = externalProxy != null && !IsHttpUpstreamHop(externalProxy.ProxyType);
             var hostname = connectHostName;
             var port = connectPortNumber;
 
@@ -1091,8 +1253,8 @@ internal class TcpConnectionFactory : IDisposable
 
                 // Select local bind after destination resolution so IPv4/IPv6 adapters can coexist (#951).
                 var resolvedBind = UpStreamEndPointSelector.Resolve(ipAddress.AddressFamily,
-                    sessionHttpClient.UpStreamEndPoint, sessionHttpClient.UpStreamEndPointIPv4,
-                    sessionHttpClient.UpStreamEndPointIPv6,
+                    sessionHttpClient?.UpStreamEndPoint, sessionHttpClient?.UpStreamEndPointIPv4,
+                    sessionHttpClient?.UpStreamEndPointIPv6,
                     proxyServer.UpStreamEndPoint, proxyServer.UpStreamEndPointIPv4,
                     proxyServer.UpStreamEndPointIPv6);
                 // Prefer selector result; fall back to the legacy single endpoint only when families match.
@@ -1129,6 +1291,14 @@ internal class TcpConnectionFactory : IDisposable
                         if (proxyPassword != null) proxySocket.ProxyPass = proxyPassword;
                     }
 
+                    // SOCKS5 with default credentials means RFC 1961 GSS-API: the platform provider
+                    // authenticates with the process identity, the SOCKS equivalent of Negotiate.
+                    if (externalProxy.ProxyType == ExternalProxyType.Socks5 && externalProxy.UseDefaultCredentials)
+                    {
+                        proxySocket.GssapiPackage = "Negotiate";
+                        proxySocket.GssapiTargetName = externalProxy.TargetSpn;
+                    }
+
                     attemptSocket = proxySocket;
                 }
                 else
@@ -1140,7 +1310,7 @@ internal class TcpConnectionFactory : IDisposable
                 {
                     if (resolvedBind != null) attemptSocket.Bind(resolvedBind);
 
-                    attemptSocket.NoDelay = proxyServer.NoDelay;
+                    attemptSocket.NoDelay = proxyServer.EffectiveOriginNoDelay;
                     attemptSocket.ReceiveTimeout = proxyServer.ConnectionTimeOutSeconds * 1000;
                     attemptSocket.SendTimeout = proxyServer.ConnectionTimeOutSeconds * 1000;
                     attemptSocket.LingerState = new LingerOption(true, proxyServer.TcpTimeWaitSeconds);
@@ -1153,23 +1323,42 @@ internal class TcpConnectionFactory : IDisposable
 
                     if (socks)
                     {
-                        Task connectTask = externalProxy!.ProxyDnsRequests
+                        // An ordered chain whose first hop is SOCKS tunnels the next hop: hop 1 is asked
+                        // to reach the next proxy, and the origin request is negotiated through that
+                        // tunnel below (see the NextHop stages after the stream is created). A chained
+                        // hop is always named, never pre-resolved here, so the proxy resolves it itself.
+                        var nextHop = externalProxy!.NextHop;
+                        var socksTargetHost = nextHop?.HostName ?? connectHostName;
+                        var socksTargetPort = nextHop?.Port ?? connectPortNumber;
+
+                        Task connectTask = externalProxy.ProxyDnsRequests || nextHop != null
                             ? ProxySocketConnectionTaskFactory.CreateTask((ProxySocket.ProxySocket)attemptSocket,
-                                connectHostName, connectPortNumber)
+                                socksTargetHost, socksTargetPort)
                             : ProxySocketConnectionTaskFactory.CreateTask((ProxySocket.ProxySocket)attemptSocket,
-                                socksRemoteIpAddresses![0], connectPortNumber);
+                                socksRemoteIpAddresses![0], socksTargetPort);
 
                         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(attemptToken);
                         timeoutCts.CancelAfter(connectTimeoutMs);
-                        await Task.WhenAny(connectTask, Task.Delay(Timeout.Infinite, timeoutCts.Token));
+                        var connected = await Task.WhenAny(connectTask,
+                            Task.Delay(Timeout.Infinite, timeoutCts.Token)).ConfigureAwait(false);
 
-                        if (!connectTask.IsCompleted || !attemptSocket.Connected)
+                        if (connected != connectTask || !attemptSocket.Connected)
                         {
-                            try { connectTask.Dispose(); } catch { /* ignore */ }
+                            // Cancelling the APM connect is not possible, but closing its socket is: the
+                            // pending Begin/EndConnect then completes with ObjectDisposedException instead of
+                            // being abandoned for the OS connect timeout with its callback still armed.
+                            attemptSocket.Dispose();
+                            try
+                            {
+                                await connectTask.ConfigureAwait(false);
+                            }
+                            catch (Exception)
+                            {
+                                // The observed failure is reported below as a timeout or cancellation.
+                            }
 
                             if (attemptToken.IsCancellationRequested)
                             {
-                                attemptSocket.Dispose();
                                 return (false, null, null, new OperationCanceledException(attemptToken),
                                     ipAddress);
                             }
@@ -1227,6 +1416,7 @@ internal class TcpConnectionFactory : IDisposable
             // and a fast failure (e.g. immediate ECONNREFUSED) advances to the next address immediately
             // rather than waiting out the rest of the stagger delay.
             Exception? lastException = null;
+            var winner = false;
             using (var raceCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
                 var inFlight =
@@ -1287,7 +1477,8 @@ internal class TcpConnectionFactory : IDisposable
                             boundEndPoint = attempt.Bound;
                             await raceCts.CancelAsync();
                             AbandonLosingAttempts(inFlight);
-                            goto raceDecided; // NOSONAR S907 -- Exits both nested Happy Eyeballs loops after selecting a winner.
+                            winner = true;
+                            break;
                         }
 
                         if (attempt.Error != null)
@@ -1301,14 +1492,52 @@ internal class TcpConnectionFactory : IDisposable
 
                         if (timing != null) timing.FailedAddressAttempts++;
                     }
+
+                    if (winner)
+                    {
+                        break;
+                    }
                 }
 
-                await raceCts.CancelAsync();
+                if (!winner)
+                {
+                    await raceCts.CancelAsync();
+                }
             }
 
-            raceDecided:
             if (tcpServerSocket == null)
             {
+                // Ordered failover for a system/PAC-resolved upstream list: a candidate that cannot be
+                // reached advances to the next one, ending with DIRECT. Without this the first unreachable
+                // corporate proxy would fail the request even though the PAC answer named a working one.
+                if (sessionArgs is not null &&
+                    sessionArgs.Extras?.UpstreamFailover is { } failover &&
+                    HasRemainingFailoverCandidate(failover, externalProxy))
+                {
+                    var nextCandidate = failover.Next();
+                    if (nextCandidate is not null)
+                    {
+                        var nextProxy = nextCandidate.IsDirect ? null : nextCandidate.ToExternalProxy();
+                        sessionArgs.CustomUpStreamProxyUsed = nextProxy;
+
+                        var retryProxy = nextProxy is null
+                            ? null
+                            : GetEffectiveUpstreamProxy(nextProxy, remoteHostName, remotePort);
+                        var retryCacheKey = GetConnectionCacheKey(remoteHostName, remotePort, isHttps,
+                            applicationProtocols, upStreamEndPoint, retryProxy, connectHost, connectPort,
+                            upStreamEndPointIPv4, upStreamEndPointIPv6);
+
+                        ProxyDiagnostics.ReportTrace(proxyServer.Logger,
+                            $"Upstream candidate {externalProxy?.ToString() ?? "DIRECT"} did not connect to " +
+                            $"{remoteHostName}:{remotePort}; trying {nextCandidate}.");
+
+                        return await CreateServerConnection(remoteHostName, remotePort, httpVersion, isHttps,
+                            sslProtocol, applicationProtocols, isConnect, proxyServer, sessionArgs, upStreamEndPoint,
+                            retryProxy, retryCacheKey, prefetch, cancellationToken, connectHost, connectPort,
+                            upStreamEndPointIPv4, upStreamEndPointIPv6).ConfigureAwait(false);
+                    }
+                }
+
                 if (sessionArgs != null && proxyServer.CustomUpStreamProxyFailureFunc != null)
                 {
                     var newUpstreamProxy = await proxyServer.CustomUpStreamProxyFailureFunc(sessionArgs);
@@ -1349,31 +1578,96 @@ internal class TcpConnectionFactory : IDisposable
 
             await proxyServer.InvokeServerConnectionCreateEvent(tcpServerSocket);
 
-            var networkStream = new NetworkStream(tcpServerSocket, true);
+            var networkStream = TcpTransportFactory.CreateTcpTransport(
+                tcpServerSocket, ownsSocket: true, proxyServer.LinuxTransport, proxyServer.EffectiveIoUringShards(), proxyServer.EffectiveIoUringBuffers());
+
+            // When the upstream hop itself is TLS, the handshake completes here — before any
+            // Proxy-Authorization, CONNECT, or plain HTTP request is written — so proxy credentials and
+            // the request never travel in the clear. Every later layer (CONNECT handling, request
+            // writing, origin TLS inside the tunnel) then stacks on top of this stream unchanged.
+            Stream transportStream = networkStream;
+            if (externalProxy != null && externalProxy.ProxyType == ExternalProxyType.Https)
+                transportStream = await EstablishUpstreamProxyTlsAsync(proxyServer, networkStream, externalProxy,
+                    sessionArgs, cancellationToken);
+
+            // Ordered chain whose first hop is SOCKS: the tunnel above already terminates at the next hop,
+            // so the origin hop is negotiated through it. A SOCKS next hop speaks RFC 1928 inside the first
+            // tunnel; an HTTP/HTTPS next hop speaks CONNECT. Either way the origin request then rides the
+            // resulting stream exactly as it would after a single hop.
+            var chainedHop = externalProxy != null && !IsHttpUpstreamHop(externalProxy.ProxyType)
+                ? externalProxy.NextHop
+                : null;
+            if (chainedHop != null)
+            {
+                // The first tunnel is a bare socket stream here, so give SOCKS/HTTP framing one buffered
+                // layer and keep it as the stream the origin TLS then stacks on.
+                stream = new HttpServerStream(proxyServer, transportStream, proxyServer.BufferPool,
+                    cancellationToken);
+                if (IsHttpUpstreamHop(chainedHop.ProxyType))
+                {
+                    if (chainedHop.ProxyType == ExternalProxyType.Https)
+                    {
+                        var nextHopTls = await EstablishUpstreamProxyTlsAsync(proxyServer, stream, chainedHop,
+                            sessionArgs, cancellationToken);
+                        stream = new HttpServerStream(proxyServer, nextHopTls, proxyServer.BufferPool,
+                            cancellationToken);
+                    }
+
+                    upstreamProxyWinAuthenticated = await EstablishHttpUpstreamConnectAsync(proxyServer, stream,
+                        chainedHop, $"{connectHostName}:{connectPortNumber}", isHttps, httpVersion,
+                        cancellationToken);
+                }
+                else
+                {
+                    await SocksUpstreamClient.ConnectAsync(stream, chainedHop, connectHostName, connectPortNumber,
+                        cancellationToken);
+                }
+
+                timing?.MarkUpstreamProxyConnected();
+            }
 
             // Direct HTTPS (no HTTP CONNECT hop): SslStream must wrap NetworkStream, not an
             // intermediate HttpServerStream. Nesting HttpServerStream→SslStream→HttpServerStream
             // (previous layout) forced 8 KiB inner reads that split TLS records and added a copy
             // on every MITM origin write — cleartext only has one HttpServerStream layer.
-            if (externalProxy != null && externalProxy.ProxyType == ExternalProxyType.Http && (isConnect || isHttps))
+            if (externalProxy != null && IsHttpUpstreamHop(externalProxy.ProxyType) && (isConnect || isHttps))
             {
-                stream = new HttpServerStream(proxyServer, networkStream, proxyServer.BufferPool, cancellationToken);
+                stream = new HttpServerStream(proxyServer, transportStream, proxyServer.BufferPool,
+                    cancellationToken);
 
-                // Ordered two-hop chain (issue #909): CONNECT to NextHop through the first proxy,
-                // then CONNECT to the origin through that tunnel. Only HTTP hops are supported.
+                // Ordered two-hop chain (issue #909): CONNECT to NextHop through the first proxy, then
+                // negotiate the origin through that tunnel. The second hop speaks either HTTP CONNECT or
+                // RFC 1928, so a SOCKS second hop no longer has to be rejected.
                 if (externalProxy.NextHop != null)
                 {
-                    if (externalProxy.NextHop.ProxyType != ExternalProxyType.Http)
-                        throw new NotSupportedException(
-                            "Upstream proxy chaining currently supports HTTP hops only (SOCKS NextHop is not implemented).");
-
-                    var nextAuthority = $"{externalProxy.NextHop.HostName}:{externalProxy.NextHop.Port}";
+                    var nextHop = externalProxy.NextHop;
+                    var nextAuthority = $"{nextHop.HostName}:{nextHop.Port}";
                     var hop1WinAuth = await EstablishHttpUpstreamConnectAsync(proxyServer, stream, externalProxy,
                         nextAuthority, isHttps, httpVersion, cancellationToken);
-                    var originAuthority = $"{connectHostName}:{connectPortNumber}";
-                    var hop2WinAuth = await EstablishHttpUpstreamConnectAsync(proxyServer, stream,
-                        externalProxy.NextHop, originAuthority, isHttps, httpVersion, cancellationToken);
-                    upstreamProxyWinAuthenticated = hop1WinAuth || hop2WinAuth;
+                    upstreamProxyWinAuthenticated = hop1WinAuth;
+
+                    if (IsHttpUpstreamHop(nextHop.ProxyType))
+                    {
+                        if (nextHop.ProxyType == ExternalProxyType.Https)
+                        {
+                            var nextHopTls = await EstablishUpstreamProxyTlsAsync(proxyServer, stream, nextHop,
+                                sessionArgs, cancellationToken);
+                            stream = new HttpServerStream(proxyServer, nextHopTls, proxyServer.BufferPool,
+                                cancellationToken);
+                        }
+
+                        var originAuthority = $"{connectHostName}:{connectPortNumber}";
+                        var hop2WinAuth = await EstablishHttpUpstreamConnectAsync(proxyServer, stream, nextHop,
+                            originAuthority, isHttps, httpVersion, cancellationToken);
+                        upstreamProxyWinAuthenticated = hop1WinAuth || hop2WinAuth;
+                    }
+                    else
+                    {
+                        // The tunnel to the second hop is now open; RFC 1928 runs inside it, and the stream
+                        // it returns carries origin bytes exactly like a single SOCKS hop would.
+                        await SocksUpstreamClient.ConnectAsync(stream, nextHop, connectHostName, connectPortNumber,
+                            cancellationToken);
+                    }
                 }
                 else
                 {
@@ -1386,9 +1680,42 @@ internal class TcpConnectionFactory : IDisposable
 
                 if (isHttps)
                 {
+                    proxyServer.RejectUpstreamFingerprint(sessionArgs?.UpstreamHttpClient);
                     // CONNECT tunnel: wrap TLS on the existing HttpServerStream (may hold buffered
                     // bytes from the CONNECT response). leaveInnerOpen:false — disposing the outer
                     // HttpServerStream tears down the chain.
+                    if (UseManagedOriginTls(proxyServer, remoteHostName, legacyCipherFallback))
+                    {
+                        try
+                        {
+                            var managed = proxyServer.CreateManagedTlsStream(stream, leaveInnerStreamOpen: false);
+                            stream = new HttpServerStream(proxyServer, managed, proxyServer.BufferPool, cancellationToken);
+                            (negotiatedApplicationProtocol, bool usedManagedCertificate) = await AuthenticateManagedClientAsync(
+                                proxyServer, managed, sessionArgs,
+                                new ManagedClientHello
+                                {
+                                    RemoteHostName = remoteHostName,
+                                    RemotePort = remotePort,
+                                    ApplicationProtocols = applicationProtocols,
+                                    EnabledSslProtocols = enabledSslProtocols,
+                                    Timing = timing,
+                                },
+                                cancellationToken);
+                            usedClientCertificate |= usedManagedCertificate;
+                        }
+                        catch (Exception ex) when (IsLegacyCipherFailure(ex))
+                        {
+                            RememberLegacyCipherHost(remoteHostName);
+                            if (stream != null) await stream.DisposeAsync();
+                            tcpServerSocket?.Close();
+                            stream = null;
+                            tcpServerSocket = null;
+                            legacyCipherFallback = true;
+                            continue;
+                        }
+                    }
+                    else
+                    {
                     var sslStream = new SslStream(stream, leaveInnerStreamOpen: false,
                         (sender, certificate, chain, sslPolicyErrors) =>
                             proxyServer.ValidateServerCertificate(sender, sessionArgs, certificate, chain,
@@ -1418,11 +1745,50 @@ internal class TcpConnectionFactory : IDisposable
                     ProxyLog.OriginHandshakeSucceeded(proxyServer.Logger, remoteHostName, remotePort,
                         negotiatedApplicationProtocol);
                     timing?.MarkTlsHandshakeCompleted();
+                    originSslStream = sslStream;
+                    }
                 }
             }
             else if (isHttps)
             {
-                var sslStream = new SslStream(networkStream, leaveInnerStreamOpen: false,
+                proxyServer.RejectUpstreamFingerprint(sessionArgs?.UpstreamHttpClient);
+
+                // A chained hop already produced a tunnelled stream to the origin; origin TLS stacks on it
+                // exactly as it would on the direct socket stream.
+                var originTransport = stream as Stream ?? networkStream;
+                if (UseManagedOriginTls(proxyServer, remoteHostName, legacyCipherFallback))
+                {
+                    try
+                    {
+                        var managed = proxyServer.CreateManagedTlsStream(originTransport, leaveInnerStreamOpen: false);
+                        stream = new HttpServerStream(proxyServer, managed, proxyServer.BufferPool, cancellationToken);
+                        (negotiatedApplicationProtocol, bool usedManagedCertificate) = await AuthenticateManagedClientAsync(
+                            proxyServer, managed, sessionArgs,
+                            new ManagedClientHello
+                            {
+                                RemoteHostName = remoteHostName,
+                                RemotePort = remotePort,
+                                ApplicationProtocols = applicationProtocols,
+                                EnabledSslProtocols = enabledSslProtocols,
+                                Timing = timing,
+                            },
+                            cancellationToken);
+                        usedClientCertificate |= usedManagedCertificate;
+                    }
+                    catch (Exception ex) when (IsLegacyCipherFailure(ex))
+                    {
+                        RememberLegacyCipherHost(remoteHostName);
+                        if (stream != null) await stream.DisposeAsync();
+                        tcpServerSocket?.Close();
+                        stream = null;
+                        tcpServerSocket = null;
+                        legacyCipherFallback = true;
+                        continue;
+                    }
+                }
+                else
+                {
+                var sslStream = new SslStream(originTransport, leaveInnerStreamOpen: false,
                     (sender, certificate, chain, sslPolicyErrors) =>
                         proxyServer.ValidateServerCertificate(sender, sessionArgs, certificate, chain,
                             sslPolicyErrors),
@@ -1450,10 +1816,14 @@ internal class TcpConnectionFactory : IDisposable
                 ProxyLog.OriginHandshakeSucceeded(proxyServer.Logger, remoteHostName, remotePort,
                     negotiatedApplicationProtocol);
                 timing?.MarkTlsHandshakeCompleted();
+                originSslStream = sslStream;
+                }
             }
             else
             {
-                stream = new HttpServerStream(proxyServer, networkStream, proxyServer.BufferPool, cancellationToken);
+                // A chained hop already wrapped the tunnelled stream; wrapping again would insert a
+                // second buffered layer over the same tunnel.
+                stream ??= new HttpServerStream(proxyServer, transportStream, proxyServer.BufferPool, cancellationToken);
             }
         }
 #pragma warning disable SYSLIB0039 // TLS 1.0/1.1 are intentionally retained for legacy upstream compatibility fallback.
@@ -1478,7 +1848,7 @@ internal class TcpConnectionFactory : IDisposable
 
             retry = false;
             ProxyMetrics.PoolDowngraded();
-            goto retry; // NOSONAR S907 -- TLS compatibility fallback must restart the complete connection attempt.
+            continue;
         }
         catch (AuthenticationException ex) when (ex.HResult == unchecked((int)0x80131501) && retry &&
                                                  enabledSslProtocols >= SslProtocols.Tls11 && // NOSONAR S4423 - legacy fallback gate
@@ -1499,10 +1869,9 @@ internal class TcpConnectionFactory : IDisposable
                     proxyServer.TryRecordDecryptFailure(remoteHostName, ex);
                 throw;
             }
-
             retry = false;
             ProxyMetrics.PoolDowngraded();
-            goto retry; // NOSONAR S907 -- TLS compatibility fallback must restart the complete connection attempt.
+            continue;
         }
         catch (AuthenticationException ex) when (AlpnNegotiation.IsAlpnNegotiationFailure(ex))
         {
@@ -1527,13 +1896,23 @@ internal class TcpConnectionFactory : IDisposable
             throw;
         }
 
+            break;
+        }
+
         timing?.MarkEstablished();
+
+        // Capture the endpoint binding once the socket is fully established: a failed or retried attempt
+        // never reached here, so nothing has to be released on those paths.
+        var originChannelBinding = originSslStream == null
+            ? null
+            : TryCaptureOriginChannelBinding(originSslStream, proxyServer);
 
         return new TcpServerConnection(proxyServer, tcpServerSocket, stream, remoteHostName, remotePort, isHttps,
             negotiatedApplicationProtocol, httpVersion, externalProxy, boundEndPoint ?? upStreamEndPoint, cacheKey)
         {
             IsWinAuthenticated = upstreamProxyWinAuthenticated,
             UsedClientCertificate = usedClientCertificate,
+            OriginChannelBinding = originChannelBinding,
             Timing = timing,
             PoolSizeLimit = sessionArgs?.UpstreamHttpClient?.MaxConnectionsPerServer
                             ?? sessionArgs?.ProxyEndPoint?.MaxCachedConnections
@@ -1632,6 +2011,50 @@ internal class TcpConnectionFactory : IDisposable
     }
 
     /// <summary>
+    ///     True for upstream proxy types Titanium speaks HTTP to (plaintext or TLS-wrapped), as opposed to
+    ///     SOCKS.
+    /// </summary>
+    internal static bool IsHttpUpstreamHop(ExternalProxyType proxyType)
+    {
+        return proxyType is ExternalProxyType.Http or ExternalProxyType.Https;
+    }
+
+    /// <summary>
+    ///     Completes the TLS handshake with an HTTPS upstream proxy, so every byte after it — the
+    ///     <c>Proxy-Authorization</c> credentials, the <c>CONNECT</c>, the plain HTTP request — is
+    ///     confidential. Certificate validation goes through the same origin callback as any other
+    ///     upstream TLS hop, so pinning, custom CAs, and <c>IgnoreServerCertificateErrors</c> behave
+    ///     identically.
+    /// </summary>
+    private static async Task<Stream> EstablishUpstreamProxyTlsAsync(ProxyServer proxyServer, Stream networkStream,
+        IExternalProxy proxy, SessionEventArgsBase? sessionArgs, CancellationToken cancellationToken)
+    {
+        var sslStream = new SslStream(networkStream, leaveInnerStreamOpen: false,
+            (sender, certificate, chain, sslPolicyErrors) =>
+                proxyServer.ValidateServerCertificate(sender, sessionArgs, certificate, chain, sslPolicyErrors));
+
+        var options = new SslClientAuthenticationOptions
+        {
+            ApplicationProtocols = null,
+            TargetHost = proxy.HostName,
+            ClientCertificates = null,
+            EnabledSslProtocols = proxyServer.SupportedSslProtocols,
+            CertificateRevocationCheckMode = proxyServer.CheckCertificateRevocation
+        };
+
+        try
+        {
+            await sslStream.AuthenticateAsClientAsync(options, cancellationToken);
+            return sslStream;
+        }
+        catch
+        {
+            await sslStream.DisposeAsync();
+            throw;
+        }
+    }
+
+    /// <summary>
     ///     Sends an HTTP CONNECT for <paramref name="authority" /> through an already-open stream to
     ///     <paramref name="proxy" />, handling Basic and WinAuth 407 challenges. Returns whether WinAuth
     ///     was used successfully.
@@ -1683,8 +2106,25 @@ internal class TcpConnectionFactory : IDisposable
             NoteUpstreamAuthCap(proxyServer, authenticationAttempts, maxAuthAttempts);
 
             if (httpStatus.StatusCode != (int)HttpStatusCode.ProxyAuthenticationRequired ||
-                !proxy.UseDefaultCredentials ||
-                authenticationAttempts >= maxAuthAttempts ||
+                authenticationAttempts >= maxAuthAttempts)
+                throw CreateUpstreamProxyConnectException(httpStatus, headers, bodyPreview);
+
+            // RFC 7616 Digest is answered from configured user name/password credentials. It carries no
+            // per-socket context, so it is tried before the connection-oriented schemes below.
+            if (!proxy.UseDefaultCredentials &&
+                TryGetUpstreamProxyDigestChallenge(headers, out var digestParameters) &&
+                UpstreamDigestClient.TryCreateAuthorization(proxy, digestParameters!, "CONNECT", authority,
+                    authenticationData))
+            {
+                connectRequest.Headers.SetOrAddHeaderValue(KnownHeaders.ProxyAuthorization,
+                    "Digest " + UpstreamDigestClient.CurrentHeaderValue(authenticationData));
+                connectRequest.Headers.SetOrAddHeaderValue(KnownHeaders.ProxyConnection,
+                    KnownHeaders.ConnectionKeepAlive.String);
+                authenticationAttempts++;
+                continue;
+            }
+
+            if (!proxy.UseDefaultCredentials ||
                 !TryGetUpstreamProxyAuthenticationChallenge(headers, out var scheme, out var challenge))
             {
                 throw CreateUpstreamProxyConnectException(httpStatus, headers, bodyPreview);
@@ -1710,6 +2150,36 @@ internal class TcpConnectionFactory : IDisposable
                 KnownHeaders.ConnectionKeepAlive.String);
             authenticationAttempts++;
         }
+    }
+
+    /// <summary>
+    ///     Finds a <c>Proxy-Authenticate: Digest</c> challenge and returns its parameters (the value
+    ///     with the scheme token removed).
+    /// </summary>
+    private static bool TryGetUpstreamProxyDigestChallenge(HeaderCollection headers,
+        out string? challengeParameters)
+    {
+        challengeParameters = null;
+
+        var authenticationHeaders = headers.GetHeaders(KnownHeaders.ProxyAuthenticate.String);
+        if (authenticationHeaders == null) return false;
+
+        const string scheme = "Digest";
+        foreach (var header in authenticationHeaders)
+        {
+            var value = header.Value.AsSpan().TrimStart();
+            if (!value.StartsWith(scheme, StringComparison.OrdinalIgnoreCase)) continue;
+
+            // Reject a longer token that merely begins with the scheme name ("Digestish").
+            if (value.Length > scheme.Length && !char.IsWhiteSpace(value[scheme.Length])) continue;
+
+            challengeParameters = value.Length == scheme.Length
+                ? string.Empty
+                : value[scheme.Length..].Trim().ToString();
+            return true;
+        }
+
+        return false;
     }
 
     private static void NoteUpstreamAuthCap(ProxyServer proxyServer, int authenticationAttempts, int maxAuthAttempts)
@@ -1851,7 +2321,7 @@ internal class TcpConnectionFactory : IDisposable
     /// </summary>
     /// <param name="connection">The Tcp server connection to return.</param>
     /// <param name="close">Should we just close the connection instead of reusing?</param>
-    internal Task Release(TcpServerConnection? connection, bool close = false) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+    internal Task Release(TcpServerConnection? connection, bool close = false)
     {
         if (connection == null) return Task.CompletedTask;
 
@@ -1861,62 +2331,31 @@ internal class TcpConnectionFactory : IDisposable
         // Drop exclusive lease before pooling or disposing so the next Get can TryEnterLease.
         connection.ExitLease();
 
-        // An ALPN=h2 or h2c-intent socket whose HTTP/2 connection preface was never written (a capability
-        // probe or an unadopted prefetch) is not a usable h2 session: the origin applies a preface timeout
-        // and tears it down - unobservably, since the pool's health check only tests writability and its TTL
-        // is refreshed on every release. Pooling one lets it be adopted many seconds later, at which point
-        // the origin answers the belated preface with GOAWAY/INTERNAL_ERROR.
-        var unstartedHttp2Connection =
-            (connection.NegotiatedApplicationProtocol == SslApplicationProtocol.Http2 || connection.Http2Cleartext) &&
-            !connection.Http2SessionStarted;
-
-        if (close || connection.IsWinAuthenticated || connection.UsedClientCertificate
-            || !Server.EnableConnectionPool || connection.IsClosed || unstartedHttp2Connection)
+        if (close || _shuttingDown || !CanReturnToPool(connection))
         {
-            if (connection.TryScheduleDisposal()) disposalBag.Add(connection);
+            ScheduleDisposal(connection);
             return Task.CompletedTask;
         }
 
-        connection.LastAccess = DateTime.UtcNow;
+        connection.MarkPoolAccess();
+        PoolReleased(connection);
+        return Task.CompletedTask;
+    }
 
-        // Read side of poolLock: any number of releases (same or different destination) run this
-        // concurrently, contending with each other only on the destination-scoped lock (queue) below,
-        // never on a single process-wide handle. Only ClearPools/Dispose take the write side.
-        poolLock.EnterReadLock();
-        try
-        {
-            while (true)
-            {
-                var queue = cache.GetOrAdd(connection.CacheKey, static _ => new ConcurrentQueue<TcpServerConnection>());
-
-                lock (queue)
-                {
-                    // ClearOutdatedConnections removes a queue from the dictionary, under this same
-                    // per-queue lock, the moment it observes it empty. If that happened between our
-                    // GetOrAdd read above and taking this lock, `queue` is now an orphan nothing will
-                    // ever drain again - enqueueing into it would leak the connection. Re-resolve
-                    // against the dictionary instead of trusting the reference we already hold.
-                    if (!cache.TryGetValue(connection.CacheKey, out var current) || current != queue) continue;
-
-                    while (queue.Count >= (connection.PoolSizeLimit ?? Server.MaxCachedConnections) &&
-                           queue.TryDequeue(out var staleConnection))
-                        if (staleConnection.TryScheduleDisposal())
-                            disposalBag.Add(staleConnection);
-
-                    // Lease exclusivity (TryEnterLease / ExitLease) already prevents concurrent use.
-                    // Skipping ConcurrentQueue.Contains avoids an O(n) scan under high pool depth.
-                    queue.Enqueue(connection);
-                    // Pulse after the socket is visible in the pool. An earlier pulse woke the
-                    // waiter while the queue was still empty, so it slept until the connect timeout.
-                    connection.Budget?.Pulse();
-                    return Task.CompletedTask;
-                }
-            }
-        }
-        finally
-        {
-            poolLock.ExitReadLock();
-        }
+    private bool CanReturnToPool(TcpServerConnection connection)
+    {
+        // An ALPN=h2 or h2c-intent socket whose HTTP/2 connection preface was never written (a capability
+        // probe or an unadopted prefetch) is not a usable h2 session: the origin applies a preface timeout
+        // and tears it down. Pooling one lets it be adopted many seconds later.
+        bool unstartedHttp2 =
+            (connection.NegotiatedApplicationProtocol == SslApplicationProtocol.Http2 || connection.Http2Cleartext) &&
+            !connection.Http2SessionStarted;
+        return Server.EnableConnectionPool
+            && !connection.IsWinAuthenticated
+            && !connection.IsAuthenticationPinned
+            && !connection.UsedClientCertificate
+            && !connection.IsClosed
+            && !unstartedHttp2;
     }
 
     internal async Task Release(Task<TcpServerConnection?>? connectionCreateTask, bool closeServerConnection)
@@ -1938,63 +2377,13 @@ internal class TcpConnectionFactory : IDisposable
         }
     }
 
-    private async Task ClearOutdatedConnections() // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+    private async Task ClearOutdatedConnections()
     {
         while (runCleanUpTask)
         {
             try
             {
-                var cutOff = DateTime.UtcNow.AddSeconds(-Server.ConnectionTimeOutSeconds);
-
-                // Read side of poolLock: excludes this pass from running concurrently with a full
-                // ClearPools/Dispose drain, without contending with concurrent Release calls (which
-                // also take the read side and only ever contend on the per-queue lock below).
-                poolLock.EnterReadLock();
-                try
-                {
-                    foreach (var item in cache)
-                    {
-                        var queue = item.Value;
-
-                        // take the same lock used by the pool-get and release paths so that
-                        // dequeue/enqueue/removal here does not race with either.
-                        lock (queue)
-                        {
-                            while (!queue.IsEmpty)
-                                if (queue.TryDequeue(out var connection))
-                                {
-                                    if (!Server.EnableConnectionPool || connection.LastAccess < cutOff)
-                                    {
-                                        if (connection.TryScheduleDisposal())
-                                            disposalBag.Add(connection);
-                                    }
-                                    else
-                                    {
-                                        queue.Enqueue(connection);
-                                        break;
-                                    }
-                                }
-
-                            // Removing the now-empty queue under the same lock a concurrent Release
-                            // re-checks against is what makes that re-check meaningful: a queue can
-                            // only ever be removed while empty, and only while nobody else holds (or
-                            // is about to be handed) this exact lock object.
-                            if (queue.IsEmpty)
-                                ((ICollection<KeyValuePair<string, ConcurrentQueue<TcpServerConnection>>>)cache)
-                                    .Remove(new KeyValuePair<string, ConcurrentQueue<TcpServerConnection>>(item.Key,
-                                        queue));
-                        }
-                    }
-                }
-                finally
-                {
-                    poolLock.ExitReadLock();
-                }
-
-                while (!disposalBag.IsEmpty)
-                    if (disposalBag.TryTake(out var connection))
-                        connection?.Dispose();
-
+                EvictStalePooledConnections();
                 Server.TrimOriginCapabilityCaches();
             }
             catch (Exception e)
@@ -2015,10 +2404,24 @@ internal class TcpConnectionFactory : IDisposable
         }
     }
 
-    protected virtual void Dispose(bool disposing) // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+    /// <summary>One pass of the 3-second pool sweep. Safe to call beside rent and release.</summary>
+    internal void EvictStalePooledConnections()
+    {
+        long now = Environment.TickCount64;
+        long staleBefore = now - (Server.ConnectionTimeOutSeconds * 1000L);
+        foreach (var item in cache)
+        {
+            SweepBucket(item.Key, item.Value, staleBefore);
+        }
+
+        DrainDisposalBag();
+    }
+
+    protected virtual void Dispose(bool disposing)
     {
         if (disposed) return;
 
+        _shuttingDown = true;
         runCleanUpTask = false;
         _cleanupCts.Cancel();
 
@@ -2027,22 +2430,14 @@ internal class TcpConnectionFactory : IDisposable
             try
             {
                 poolLock.EnterWriteLock();
-
-                foreach (var queue in cache.Select(x => x.Value).ToList())
-                    while (!queue.IsEmpty)
-                        if (queue.TryDequeue(out var connection))
-                            disposalBag.Add(connection);
-
-                cache.Clear();
+                DrainAndClearBuckets();
             }
             finally
             {
                 poolLock.ExitWriteLock();
             }
 
-            while (!disposalBag.IsEmpty)
-                if (disposalBag.TryTake(out var connection))
-                    connection?.Dispose();
+            DrainDisposalBag();
 
             // Join the cleanup loop before disposing its CTS so Token access cannot race Dispose.
             try { _cleanupTask.Wait(TimeSpan.FromSeconds(5), _cleanupCts.Token); }
@@ -2052,6 +2447,331 @@ internal class TcpConnectionFactory : IDisposable
         }
 
         disposed = true;
+    }
+
+    private void PoolReleased(TcpServerConnection connection)
+    {
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            if (connection.IsDisposalScheduled)
+            {
+                ScheduleDisposal(connection);
+                return;
+            }
+
+            var cached = connection.PoolBucket;
+            var result = cached != null && !cached.IsRemoved
+                ? PushAndConfirm(cached, connection)
+                : cache.TryGetValue(connection.CacheKey, out var hot) && hot != null && !hot.IsRemoved
+                    ? PushAndConfirm(RememberBucket(connection, hot), connection)
+                    : PushCold(connection);
+            if (result == PoolPut.Retry)
+            {
+                continue;
+            }
+
+            if (result == PoolPut.Stored)
+            {
+                connection.Budget?.Pulse(); return;
+            }
+
+            if (result == PoolPut.Drop)
+            {
+                ScheduleDisposal(connection);
+            }
+
+            return;
+        }
+
+        ScheduleDisposal(connection);
+    }
+
+    private PoolPut PushCold(TcpServerConnection connection)
+    {
+        poolLock.EnterReadLock();
+        try
+        {
+            if (_shuttingDown)
+            {
+                return PoolPut.Drop;
+            }
+
+            var bucket = cache.GetOrAdd(connection.CacheKey, static _ => new ConnectionBucket());
+            if (bucket.IsRemoved)
+            {
+                return PoolPut.Retry;
+            }
+
+            RememberBucket(connection, bucket);
+            return PushAndConfirm(bucket, connection);
+        }
+        finally
+        {
+            poolLock.ExitReadLock();
+        }
+    }
+
+    private PoolPut PushAndConfirm(ConnectionBucket bucket, TcpServerConnection connection)
+    {
+        var limit = connection.PoolSizeLimit ?? Server.MaxCachedConnections;
+        bucket.PushBounded(connection, limit, disposalBag);
+        if (!bucket.IsRemoved && !_shuttingDown)
+        {
+            return PoolPut.Stored;
+        }
+
+        if (!TryDetach(bucket, connection))
+        {
+            return PoolPut.Done;
+        }
+
+        return _shuttingDown ? PoolPut.Drop : PoolPut.Retry;
+    }
+
+    private bool TryDetach(ConnectionBucket bucket, TcpServerConnection target)
+    {
+        var held = new List<TcpServerConnection>();
+        var found = false;
+        while (bucket.TryPop(out var item) && item != null)
+        {
+            if (ReferenceEquals(item, target))
+            {
+                found = true;
+                break;
+            }
+
+            held.Add(item);
+        }
+
+        RestoreHeld(bucket, held);
+        return found;
+    }
+
+    private void RestoreHeld(ConnectionBucket bucket, List<TcpServerConnection> held)
+    {
+        foreach (var item in held)
+        {
+            if (bucket.IsRemoved || item.IsDisposalScheduled || _shuttingDown)
+            {
+                if (item.TryEnterLease())
+                {
+                    ScheduleDisposal(item);
+                }
+
+                continue;
+            }
+
+            bucket.Push(item);
+        }
+    }
+
+    private void SweepBucket(string key, ConnectionBucket bucket, long staleBefore)
+    {
+        var keep = new List<TcpServerConnection>();
+        while (bucket.TryPop(out var connection) && connection != null)
+        {
+            if (!Server.EnableConnectionPool || connection.LastAccessTick64 < staleBefore)
+            {
+                // Lease exclusivity: a renter that already owns the socket must not be disposed.
+                if (connection.TryEnterLease())
+                {
+                    ScheduleDisposal(connection);
+                }
+            }
+            else
+            {
+                keep.Add(connection);
+            }
+        }
+
+        foreach (var connection in keep)
+        {
+            if (bucket.IsRemoved || connection.IsDisposalScheduled)
+            {
+                if (connection.TryEnterLease())
+                {
+                    ScheduleDisposal(connection);
+                }
+
+                continue;
+            }
+
+            bucket.Push(connection);
+            if (bucket.IsRemoved || _shuttingDown)
+            {
+                DrainRemoved(bucket);
+            }
+        }
+
+        if (!bucket.IsEmpty)
+        {
+            return;
+        }
+
+        RemoveBucketIfEmpty(key, bucket);
+    }
+
+    private void DrainRemoved(ConnectionBucket bucket)
+    {
+        while (bucket.TryPop(out var item) && item != null)
+        {
+            if (item.TryEnterLease())
+            {
+                ScheduleDisposal(item);
+            }
+        }
+    }
+
+    private void RemoveBucketIfEmpty(string key, ConnectionBucket bucket)
+    {
+        poolLock.EnterWriteLock();
+        try
+        {
+            if (bucket.IsRemoved || !bucket.IsEmpty)
+            {
+                return;
+            }
+
+            bucket.MarkRemoved();
+            DrainRemoved(bucket);
+            cache.TryRemove(new KeyValuePair<string, ConnectionBucket>(key, bucket));
+        }
+        finally
+        {
+            poolLock.ExitWriteLock();
+        }
+    }
+
+    private void DrainAndClearBuckets()
+    {
+        foreach (var bucket in cache.Values)
+        {
+            bucket.MarkRemoved();
+            while (bucket.TryPop(out var connection) && connection != null)
+            {
+                ScheduleDisposal(connection);
+            }
+        }
+
+        cache.Clear();
+    }
+
+    private void ScheduleDisposal(TcpServerConnection connection)
+    {
+        if (!connection.TryScheduleDisposal())
+        {
+            return;
+        }
+
+        if (disposed)
+        {
+            // The cleanup loop has already stopped and the bag will never be drained again, so a late
+            // release after Dispose must dispose the socket here instead of leaking it.
+            connection.Dispose();
+            return;
+        }
+
+        disposalBag.Add(connection);
+    }
+
+    private void DrainDisposalBag()
+    {
+        while (disposalBag.TryTake(out var connection))
+        {
+            connection?.Dispose();
+        }
+    }
+
+    private enum PoolPut
+    {
+        Stored,
+        Retry,
+        Done,
+        Drop,
+    }
+
+    /// <summary>
+    /// Array-backed LIFO of idle sockets for one cache key. <see cref="_removed" /> is set before the
+    /// bucket leaves <see cref="cache" />. A push that observes it afterwards drains the socket back out.
+    /// The stack grows under <see cref="_gate" /> and nulls a slot when it is popped.
+    /// </summary>
+    internal sealed class ConnectionBucket
+    {
+        private readonly Lock _gate = new();
+
+        private TcpServerConnection?[] _slots = new TcpServerConnection?[8];
+
+        private int _count;
+
+        private volatile bool _removed;
+
+        internal bool IsRemoved => _removed;
+
+        internal bool IsEmpty
+        {
+            get
+            {
+                lock (_gate)
+                    return _count == 0;
+            }
+        }
+
+        internal void MarkRemoved() => _removed = true;
+
+        internal void Push(TcpServerConnection connection)
+        {
+            lock (_gate)
+                PushLocked(connection);
+        }
+
+        internal bool TryPop(out TcpServerConnection? connection)
+        {
+            lock (_gate)
+            {
+                if (_count == 0)
+                {
+                    connection = null;
+                    return false;
+                }
+
+                var index = --_count;
+                connection = _slots[index];
+                _slots[index] = null;
+                return connection != null;
+            }
+        }
+
+        internal void PushBounded(TcpServerConnection connection, int limit, ConcurrentBag<TcpServerConnection> disposal)
+        {
+            lock (_gate)
+            {
+                while (_count >= limit)
+                {
+                    if (_count == 0)
+                        break;
+
+                    var index = --_count;
+                    var stale = _slots[index];
+                    _slots[index] = null;
+                    if (stale != null && stale.TryScheduleDisposal())
+                        disposal.Add(stale);
+                }
+
+                PushLocked(connection);
+            }
+        }
+
+        private void PushLocked(TcpServerConnection connection)
+        {
+            if (_count == _slots.Length)
+            {
+                var grown = new TcpServerConnection[_slots.Length * 2];
+                Array.Copy(_slots, grown, _count);
+                _slots = grown;
+            }
+
+            _slots[_count++] = connection;
+        }
     }
 
     /// <summary>TLS SNI and the name checked against the origin certificate. A cluster's serverName replaces the origin host.</summary>
@@ -2102,7 +2822,8 @@ internal class TcpConnectionFactory : IDisposable
         {
             await socket.ConnectAsync(new UnixDomainSocketEndPoint(path), cancellationToken).ConfigureAwait(false);
             var stream = new HttpServerStream(
-                proxyServer, new NetworkStream(socket, ownsSocket: true), proxyServer.BufferPool, cancellationToken);
+                proxyServer, TcpTransportFactory.CreateTcpTransport(
+                    socket, ownsSocket: true, proxyServer.LinuxTransport, proxyServer.EffectiveIoUringShards(), proxyServer.EffectiveIoUringBuffers()), proxyServer.BufferPool, cancellationToken);
             return new TcpServerConnection(
                 proxyServer, socket, stream, remoteHostName, remotePort, false, default, httpVersion, null, null, cacheKey)
             {

@@ -7,6 +7,7 @@ using System.Net.Quic;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using Titanium.Quic;
 using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Extensions;
 using Titanium.Web.Proxy.Network.Quic;
@@ -78,8 +79,15 @@ public class TransparentQuicProxyEndPoint : TransparentBaseProxyEndPoint, IQuicI
     ///     <see cref="TransparentBaseProxyEndPoint.ForwardHost" /> /
     ///     <see cref="TransparentBaseProxyEndPoint.ForwardPort" />; if neither is set the connection is
     ///     rejected.
+    ///     <para>
+    ///         The same property exists on <see cref="TransparentBaseProxyEndPoint" /> for the TCP
+    ///         listener; the two are independent because a QUIC listener resolves its destination from the
+    ///         UDP datagram's control message while a TCP listener reads the socket's NAT state. The TCP
+    ///         declaration is hidden here deliberately so a <see cref="TransparentQuicProxyEndPoint" />
+    ///         keeps its own documented surface.
+    ///     </para>
     /// </summary>
-    public IOriginalDestinationResolver? OriginalDestinationResolver { get; set; }
+    public new IOriginalDestinationResolver? OriginalDestinationResolver { get; set; }
 
     /// <summary>
     ///     Maximum number of concurrent inbound client-initiated bidirectional streams per QUIC connection
@@ -114,9 +122,10 @@ public class TransparentQuicProxyEndPoint : TransparentBaseProxyEndPoint, IQuicI
     public TimeSpan IdleTimeout { get; set; } = TimeSpan.FromSeconds(60);
 
     /// <summary>
-    ///     Documented for origin-upgrade scenarios; dual-listen reverse HTTP/3 on
-    ///     <see cref="TransparentProxyEndPoint.EnableHttp3" /> is the supported path for client-facing
-    ///     <c>Alt-Svc</c> discovery. This flag remains unused on UDP-only endpoints (no H1/H2 listen).
+    ///     No-op on this UDP-only listener. Dual-listen reverse HTTP/3
+    ///     (<see cref="TransparentProxyEndPoint.EnableHttp3" />) is the path that advertises
+    ///     <c>Alt-Svc</c> to clients. The member stays on the public surface so shipped callers
+    ///     keep compiling.
     ///     Default: <see langword="false" />.
     /// </summary>
     public bool AdvertiseToHttpClients { get; set; } = false;
@@ -134,6 +143,10 @@ public class TransparentQuicProxyEndPoint : TransparentBaseProxyEndPoint, IQuicI
     /// </summary>
     internal QuicListener? LoopbackV4QuicListener { get; set; }
 
+    internal ManagedQuicListener? ManagedQuicListener { get; set; }
+
+    internal ManagedQuicListener? LoopbackV4ManagedQuicListener { get; set; }
+
     /// <summary>
     ///     Transient per-connection <see cref="BeforeQuicAuthenticateEventArgs" /> created in the
     ///     <c>ConnectionOptionsCallback</c> and consumed by the accept loop. Uses a
@@ -143,6 +156,9 @@ public class TransparentQuicProxyEndPoint : TransparentBaseProxyEndPoint, IQuicI
     /// </summary>
     internal ConditionalWeakTable<QuicConnection, BeforeQuicAuthenticateEventArgs>
         PendingQuicAuthArgs { get; } = new();
+
+    internal ConditionalWeakTable<ManagedQuicConnection, BeforeQuicAuthenticateEventArgs>
+        PendingManagedQuicAuthArgs { get; } = new();
 
     QuicListener? IQuicInboundEndPoint.QuicListener
     {
@@ -156,8 +172,23 @@ public class TransparentQuicProxyEndPoint : TransparentBaseProxyEndPoint, IQuicI
         set => LoopbackV4QuicListener = value;
     }
 
+    ManagedQuicListener? IQuicInboundEndPoint.ManagedQuicListener
+    {
+        get => ManagedQuicListener;
+        set => ManagedQuicListener = value;
+    }
+
+    ManagedQuicListener? IQuicInboundEndPoint.LoopbackV4ManagedQuicListener
+    {
+        get => LoopbackV4ManagedQuicListener;
+        set => LoopbackV4ManagedQuicListener = value;
+    }
+
     ConditionalWeakTable<QuicConnection, BeforeQuicAuthenticateEventArgs> IQuicInboundEndPoint.PendingQuicAuthArgs =>
         PendingQuicAuthArgs;
+
+    ConditionalWeakTable<ManagedQuicConnection, BeforeQuicAuthenticateEventArgs> IQuicInboundEndPoint.PendingManagedQuicAuthArgs =>
+        PendingManagedQuicAuthArgs;
 
     IOriginalDestinationResolver? IQuicInboundEndPoint.OriginalDestinationResolver =>
         OriginalDestinationResolver;
@@ -194,6 +225,12 @@ public class TransparentQuicProxyEndPoint : TransparentBaseProxyEndPoint, IQuicI
     ///     <see cref="BeforeQuicAuthenticate" /> instead.
     /// </summary>
     internal override bool HasBeforeSslAuthenticateHandlers => false;
+
+    /// <summary>
+    ///     This endpoint has no per-request authenticate callback (<see cref="InvokeBeforeHttpAuthenticate" /> is a
+    ///     no-op), so it never blocks the inline relay on one.
+    /// </summary>
+    internal override bool HasBeforeHttpAuthenticateHandlers => false;
 
     internal override Task InvokeBeforeSslAuthenticate(ProxyServer proxyServer,
         BeforeSslAuthenticateEventArgs connectArgs, ILogger logger) => Task.CompletedTask;

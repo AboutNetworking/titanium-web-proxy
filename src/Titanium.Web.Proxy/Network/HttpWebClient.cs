@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Net;
 using System.Threading;
@@ -63,6 +63,20 @@ public class HttpWebClient
     internal bool HasConnection => connection != null;
 
     /// <summary>
+    ///     Unbinds the origin connection without touching the socket. The caller keeps ownership and
+    ///     is responsible for releasing or disposing it - used when the origin socket is known to be
+    ///     unusable (e.g. an upstream proxy answered 407 with <c>Connection: close</c>) and the retry
+    ///     must open a fresh connection instead of writing into the closed one.
+    /// </summary>
+    internal void ClearConnection()
+    {
+        connection = null;
+        upstreamConnectionId = null;
+        upstreamRemoteEndPoint = null;
+        upstreamConnectionTiming = null;
+    }
+
+    /// <summary>
     ///     Upstream connection identity when bound via <see cref="BindUpstreamConnection(TcpServerConnection)" />
     ///     or <see cref="SetConnection" />; otherwise <see langword="null" />.
     /// </summary>
@@ -86,6 +100,22 @@ public class HttpWebClient
     ///     Should we close the server connection at the end of this HTTP request/response session.
     /// </summary>
     internal bool CloseServerConnection { get; set; }
+
+    /// <summary>
+    ///     Set when an authentication challenge (407) arrived on a socket the peer declared it is
+    ///     closing (<c>Connection: close</c> / <c>Proxy-Connection: close</c>). That socket cannot
+    ///     carry the next handshake leg, so the re-request must not reuse or drain it.
+    /// </summary>
+    internal bool OriginSocketUnusableAfterAuthChallenge { get; set; }
+
+    /// <summary>
+    ///     Set when a client-supplied NTLM/Negotiate token was rejected by an HTTPS origin with a fresh
+    ///     challenge while the proxy was relaying the handshake rather than terminating it. The usual cause
+    ///     is extended protection (EPA/CBT): the origin bound its challenge to its own TLS endpoint and the
+    ///     client's token carried a different binding, so no retry of the same token can succeed.
+    ///     <para>Exposed as <see cref="EventArguments.SessionEventArgsBase.SuspectedChannelBindingMismatch" />.</para>
+    /// </summary>
+    internal bool SuspectedChannelBindingMismatch { get; set; }
 
     /// <summary>
     ///     Stores internal data for the session (lazy — most H2/H3 Lite streams never touch it).
@@ -235,6 +265,7 @@ public class HttpWebClient
     internal void SetConnection(TcpServerConnection serverConnection)
     {
         serverConnection.LastAccess = DateTime.UtcNow;
+        serverConnection.LastAccessTick64 = Environment.TickCount64;
         connection = serverConnection;
         // Overwrite any previously bound multiplexed (e.g. QUIC) metadata so TCP fallback is accurate.
         BindUpstreamConnection(serverConnection);
@@ -295,14 +326,29 @@ public class HttpWebClient
     ///     Prepare and send the http(s) request
     /// </summary>
     /// <returns></returns>
-    internal ValueTask SendRequest(bool enable100ContinueBehaviour, bool isTransparent, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+    internal ValueTask SendRequest(bool enable100ContinueBehaviour, bool isTransparent,
         OriginHttpVersionPolicy originHttpVersionPolicy, CancellationToken cancellationToken)
+    {
+        return SendRequest(enable100ContinueBehaviour, isTransparent, originHttpVersionPolicy,
+            deferHeadersForBody: false, cancellationToken);
+    }
+
+    /// <summary>
+    ///     Prepare and send the http(s) request. With <paramref name="deferHeadersForBody" /> the header block is
+    ///     held (see <see cref="HttpStream.TryDeferHeaders" />) and leaves in the same write as the first request
+    ///     body bytes, which the caller must copy next without waiting for anything else. Never held for an
+    ///     <c>Expect: 100-continue</c> exchange, whose headers must reach the origin first.
+    /// </summary>
+    internal ValueTask SendRequest(bool enable100ContinueBehaviour, bool isTransparent, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+        OriginHttpVersionPolicy originHttpVersionPolicy, bool deferHeadersForBody,
+        CancellationToken cancellationToken)
     {
         RequestSentOnReusedConnection = Connection.MarkExchangeStarted();
 
         var upstreamProxy = Connection.UpStreamProxy;
 
-        var useUpstreamProxy = upstreamProxy != null && upstreamProxy.ProxyType == ExternalProxyType.Http &&
+        var useUpstreamProxy = upstreamProxy != null &&
+                               TcpConnectionFactory.IsHttpUpstreamHop(upstreamProxy.ProxyType) &&
                                !Connection.IsHttps;
 
         var serverStream = Connection.Stream;
@@ -328,8 +374,15 @@ public class HttpWebClient
             if (!upstreamProxy!.UseDefaultCredentials &&
                 !string.IsNullOrEmpty(upstreamProxy.UserName) && upstreamProxy.Password != null)
             {
-                upstreamProxyUserName = upstreamProxy.UserName;
-                upstreamProxyPassword = upstreamProxy.Password;
+                // A scheme-driven handshake (Digest, Negotiate/NTLM, ...) already put its own value on the
+                // request. Adding Basic here as well would send two Proxy-Authorization headers, and the
+                // upstream proxy would read the Basic one first - silently discarding the handshake this
+                // proxy just completed.
+                if (Request.Headers.GetFirstHeader(KnownHeaders.ProxyAuthorization) == null)
+                {
+                    upstreamProxyUserName = upstreamProxy.UserName;
+                    upstreamProxyPassword = upstreamProxy.Password;
+                }
             }
         }
         else if (!isTransparent)
@@ -377,7 +430,11 @@ public class HttpWebClient
             headerBuilder.WriteHeaders(Request.Headers, !isTransparent, upstreamProxyUserName,
                 upstreamProxyPassword, Request.UpstreamCleartextHostOverride);
 
-            writeVt = serverStream.WriteHeadersAsync(headerBuilder, cancellationToken);
+            if (deferHeadersForBody && serverStream.IsNetworkStream && !Request.ExpectContinue
+                && serverStream.TryDeferHeaders(headerBuilder))
+                writeVt = default;
+            else
+                writeVt = serverStream.WriteHeadersAsync(headerBuilder, cancellationToken);
         }
         catch
         {
@@ -434,6 +491,8 @@ public class HttpWebClient
         if (Response.StatusCode != 0) return default;
 
         Response.RequestMethod = Request.Method;
+        if (HasConnection)
+            Connection.Stream.PrepareResponseCapture(Response);
 
         ValueTask<ResponseStatusInfo?> statusVt;
         try
@@ -456,6 +515,8 @@ public class HttpWebClient
     {
         if (httpStatus == null)
         {
+            if (HasConnection)
+                Connection.Stream.EndHeaderCapture();
             // EOF before any response bytes: typically a stale pooled keep-alive connection.
             // Only replay-safe for idempotent methods with a replayable body (same gate as
             // malformed status). A POST that already reached the origin must not be replayed.
@@ -476,12 +537,13 @@ public class HttpWebClient
             Connection.Stream.HeaderBudget(isRequest: false));
         if (headersVt.IsCompletedSuccessfully)
         {
+            Connection.Stream.EndHeaderCapture();
             if (!headersVt.Result)
                 cancellationToken.ThrowIfCancellationRequested();
             return default;
         }
 
-        return ReceiveResponseAwaitHeadersAsync(headersVt, cancellationToken);
+        return ReceiveResponseAwaitHeadersAsync(headersVt, Connection.Stream, cancellationToken);
     }
 
     private async ValueTask ReceiveResponseSlowAsync(ValueTask<ResponseStatusInfo?> statusVt,
@@ -538,10 +600,17 @@ public class HttpWebClient
         new("Server returned a response that did not start with an HTTP status line.", ex);
 
     private static async ValueTask ReceiveResponseAwaitHeadersAsync(ValueTask<bool> headersVt,
-        CancellationToken cancellationToken)
+        Helpers.HttpStream stream, CancellationToken cancellationToken)
     {
-        if (!await headersVt)
-            cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            if (!await headersVt)
+                cancellationToken.ThrowIfCancellationRequested();
+        }
+        finally
+        {
+            stream.EndHeaderCapture();
+        }
     }
 
     /// <summary>
@@ -553,6 +622,8 @@ public class HttpWebClient
         upstreamConnectionId = null;
         upstreamRemoteEndPoint = null;
         upstreamConnectionTiming = null;
+        OriginSocketUnusableAfterAuthChallenge = false;
+        SuspectedChannelBindingMismatch = false;
 
         ConnectRequest?.FinishSession();
         Request?.FinishSession();
@@ -574,6 +645,8 @@ public class HttpWebClient
         clientLegHttpVersion = 0;
         originLegHttpVersion = 0;
         CloseServerConnection = false;
+        OriginSocketUnusableAfterAuthChallenge = false;
+        SuspectedChannelBindingMismatch = false;
         Request.ResetForKeepAlive();
         response?.ResetForKeepAlive();
         data?.Clear();
@@ -593,6 +666,8 @@ public class HttpWebClient
         clientLegHttpVersion = 0;
         originLegHttpVersion = 0;
         CloseServerConnection = false;
+        OriginSocketUnusableAfterAuthChallenge = false;
+        SuspectedChannelBindingMismatch = false;
         Request = request;
         if (response is not null)
             response.ResetForKeepAlive();

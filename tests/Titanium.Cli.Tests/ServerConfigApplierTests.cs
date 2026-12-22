@@ -123,6 +123,42 @@ public class ServerConfigApplierTests
     }
 
     [TestMethod]
+    public void Apply_ManagedStack_UmbrellaAndPerProtocolOverride()
+    {
+        using var untouched = new ProxyServer(userTrustRootCertificate: false);
+        untouched.UseManagedTlsStack = true;
+        ServerConfigApplier.Apply(untouched, new ServerConfig());
+        Assert.IsTrue(untouched.UseManagedTlsStack);
+        Assert.IsTrue(untouched.UseManagedQuicStack);
+
+        using var both = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.Apply(both, new ServerConfig { ManagedStack = true });
+        Assert.IsTrue(both.UseManagedTlsStack);
+        Assert.IsTrue(both.UseManagedQuicStack);
+
+        using var tlsOff = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.Apply(tlsOff, new ServerConfig { ManagedStack = true, ManagedTls = false });
+        Assert.IsFalse(tlsOff.UseManagedTlsStack);
+        Assert.IsTrue(tlsOff.UseManagedQuicStack);
+
+        using var quicOnly = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.Apply(quicOnly, new ServerConfig { ManagedQuic = true });
+        Assert.IsTrue(quicOnly.UseManagedTlsStack);
+        Assert.IsTrue(quicOnly.UseManagedQuicStack);
+
+        using var keptOff = new ProxyServer(userTrustRootCertificate: false);
+        keptOff.UseManagedTlsStack = false;
+        ServerConfigApplier.Apply(keptOff, new ServerConfig { ManagedQuic = true });
+        Assert.IsFalse(keptOff.UseManagedTlsStack);
+        Assert.IsTrue(keptOff.UseManagedQuicStack);
+
+        using var fips = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.Apply(fips, new ServerConfig { ManagedStackFipsOverride = true });
+        Assert.IsTrue(fips.AllowManagedStackUnderFips);
+        Assert.IsTrue(fips.UseManagedTlsStack);
+    }
+
+    [TestMethod]
     public void Apply_EnableHttp2False()
     {
         using var proxy = new ProxyServer(userTrustRootCertificate: false);
@@ -169,6 +205,8 @@ public class ServerConfigApplierTests
                 MaxConcurrentHttp11HttpsOriginCreates = 4,
                 MaxConcurrentClientConnections = 123,
                 NoDelay = true,
+                ClientNoDelay = false,
+                OriginNoDelay = true,
                 EnableTcpKeepAlive = true,
                 TcpTimeWaitSeconds = 30,
                 ListenerBackLog = 64,
@@ -191,6 +229,7 @@ public class ServerConfigApplierTests
                 ConnectionPoolingEnabled = true,
                 MaxCachedConnectionsPerHost = 6,
                 MaxOriginHttp2ConnectionsPerAuthority = 3,
+                MaxOriginQuicConnectionsPerAuthority = 2,
                 MaxCertificateCacheEntries = 100,
                 MaxCertificateDiskCacheEntries = 50,
                 MaxBufferedBodyBytes = 4096,
@@ -288,6 +327,8 @@ public class ServerConfigApplierTests
         Assert.AreEqual(4, proxy.MaxConcurrentHttp11HttpsOriginCreates);
         Assert.AreEqual(123, proxy.MaxConcurrentClientConnections);
         Assert.IsTrue(proxy.NoDelay);
+        Assert.IsFalse(proxy.ClientNoDelay);
+        Assert.IsTrue(proxy.OriginNoDelay);
         Assert.IsTrue(proxy.EnableTcpKeepAlive);
         Assert.AreEqual(30, proxy.TcpTimeWaitSeconds);
         Assert.AreEqual(64, proxy.ListenerBackLog);
@@ -295,6 +336,8 @@ public class ServerConfigApplierTests
         Assert.AreEqual(8, proxy.ThreadPoolWorkerThread);
 
         Assert.AreEqual(2048, proxy.ResourceLimits.MaxHeaderLineBytes);
+        Assert.AreEqual(3, proxy.ResourceLimits.MaxOriginHttp2ConnectionsPerAuthority);
+        Assert.AreEqual(2, proxy.ResourceLimits.MaxOriginQuicConnectionsPerAuthority);
         Assert.AreEqual(50, proxy.ResourceLimits.MaxHeaderCount);
         Assert.AreEqual(4096, proxy.MaxBufferedBodyBytes);
         Assert.AreEqual(1024, proxy.MaxDecodedHeaderListBytes);
@@ -529,5 +572,121 @@ public class ServerConfigApplierTests
         Assert.AreEqual(TimeSpan.FromMinutes(15), proxy.DecryptFailureBypassTtl);
         Assert.AreEqual(64, proxy.DecryptFailureBypassMaxEntries);
         Assert.AreEqual(3, proxy.DecryptFailureBypassThreshold);
+    }
+
+    [TestMethod]
+    public void Apply_LinuxTransport_SetsTheProxyAndLeavesAnOmittedValue()
+    {
+        using var omitted = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.Apply(omitted, new ServerConfig());
+        Assert.AreEqual(LinuxTransportMode.Auto, omitted.LinuxTransport);
+        Assert.AreEqual(4, omitted.IoUringShards);
+        Assert.AreEqual(256, omitted.IoUringBuffers);
+
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.Apply(proxy, new ServerConfig
+        {
+            LinuxTransport = "ioUring",
+            IoUringShards = 8,
+            IoUringBuffers = 512,
+        });
+        Assert.AreEqual(LinuxTransportMode.IoUring, proxy.LinuxTransport);
+        Assert.AreEqual(8, proxy.IoUringShards);
+        Assert.AreEqual(512, proxy.IoUringBuffers);
+    }
+
+    [TestMethod]
+    public void OriginHttpVersionDefault_IsForwardingToAFixedOrigin_ForAReverseListener()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        Assert.AreEqual(OriginHttpVersionPolicy.PreserveClientVersion, proxy.OriginHttpVersionPolicy);
+
+        ServerConfigApplier.ApplyOriginHttpVersionDefault(proxy, new TwpConfig
+        {
+            Listeners = [new ListenerConfig { Port = 8080, ForwardHost = "127.0.0.1", ForwardPort = 9000 }],
+        });
+
+        Assert.AreEqual(OriginHttpVersionPolicy.NormalizeToHttp11, proxy.OriginHttpVersionPolicy);
+    }
+
+    [TestMethod]
+    public void OriginHttpVersionDefault_PassthroughClusterListener_IsAlsoAReverseProxy()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.ApplyOriginHttpVersionDefault(proxy, new TwpConfig
+        {
+            Listeners = [new ListenerConfig { Port = 8443, DecryptSsl = true, SniDefaultClusterId = "origin" }],
+        });
+
+        Assert.AreEqual(OriginHttpVersionPolicy.NormalizeToHttp11, proxy.OriginHttpVersionPolicy);
+    }
+
+    [TestMethod]
+    public void OriginHttpVersionDefault_ExplicitOnlyListener_KeepsTheClientAuthority()
+    {
+        // No ForwardHost and no cluster routing: the client names its own destination, so it is also the
+        // authority on the version it sends upstream. This is the embedded-proxy shape.
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.ApplyOriginHttpVersionDefault(proxy, new TwpConfig
+        {
+            Listeners = [new ListenerConfig { Port = 8080 }],
+        });
+
+        Assert.AreEqual(OriginHttpVersionPolicy.PreserveClientVersion, proxy.OriginHttpVersionPolicy);
+    }
+
+    [TestMethod]
+    public void OriginHttpVersionDefault_ExplicitPolicyWins()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.ApplyOriginHttpVersionDefault(proxy, new TwpConfig
+        {
+            Server = new ServerConfig { OriginHttpVersionPolicy = "PreserveClientVersion" },
+            Listeners = [new ListenerConfig { Port = 8080, ForwardHost = "127.0.0.1", ForwardPort = 9000 }],
+        });
+
+        Assert.AreEqual(OriginHttpVersionPolicy.PreserveClientVersion, proxy.OriginHttpVersionPolicy);
+    }
+
+    [TestMethod]
+    public void OriginHttpVersionDefault_NoConfig_LeavesTheLibraryDefault()
+    {
+        using var proxy = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.ApplyOriginHttpVersionDefault(proxy, null);
+        Assert.AreEqual(OriginHttpVersionPolicy.PreserveClientVersion, proxy.OriginHttpVersionPolicy);
+
+        using var noListeners = new ProxyServer(userTrustRootCertificate: false);
+        ServerConfigApplier.ApplyOriginHttpVersionDefault(noListeners, new TwpConfig());
+        Assert.AreEqual(OriginHttpVersionPolicy.PreserveClientVersion, noListeners.OriginHttpVersionPolicy);
+    }
+
+    [TestMethod]
+    public void IsStandaloneReverseProxy_RequiresAForwardTargetOrClusterRoute()
+    {
+        Assert.IsTrue(ServerConfigApplier.IsStandaloneReverseProxy(new TwpConfig
+        {
+            Listeners = [new ListenerConfig { ForwardHost = "origin.internal" }],
+        }));
+
+        Assert.IsTrue(ServerConfigApplier.IsStandaloneReverseProxy(new TwpConfig
+        {
+            Listeners = [new ListenerConfig { SniDefaultClusterId = "origin" }],
+        }));
+
+        Assert.IsTrue(ServerConfigApplier.IsStandaloneReverseProxy(new TwpConfig
+        {
+            Listeners =
+            [
+                new ListenerConfig { Port = 8000 },
+                new ListenerConfig { Port = 8080, ForwardHost = "origin.internal" },
+            ],
+        }));
+
+        Assert.IsFalse(ServerConfigApplier.IsStandaloneReverseProxy(new TwpConfig
+        {
+            Listeners = [new ListenerConfig { Port = 8000 }],
+        }));
+
+        Assert.IsFalse(ServerConfigApplier.IsStandaloneReverseProxy(new TwpConfig()));
     }
 }

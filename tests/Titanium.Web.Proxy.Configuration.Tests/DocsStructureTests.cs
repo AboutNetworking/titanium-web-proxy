@@ -17,6 +17,9 @@ public partial class DocsStructureTests
         ("Control-plane add-ons", "/docs/plus"),
     ];
 
+    private const string ChartCaption =
+        "RPS is requests per second (gRPC bars are RPC/s), on the same harness as peer proxies. Named comparison:";
+
     private static readonly string[] PreservedCapabilityTitles =
     [
         "Debug HTTPS traffic",
@@ -140,11 +143,14 @@ public partial class DocsStructureTests
         StringAssert.Contains(text, "/download#stable-cli");
         StringAssert.Contains(text, "/docs/editions");
         StringAssert.Contains(text, "## Performance");
-        StringAssert.Contains(text, "rps-practical-linux.png");
-        StringAssert.Contains(text, "The Linux tiny-GET chart is below");
+        StringAssert.Contains(text, "rps-benchmark-linux.png");
+        StringAssert.Contains(text, ChartCaption);
+        StringAssert.Contains(text, "[Performance](/docs/performance)");
         StringAssert.Contains(text, "<HomeQuickStart />");
         StringAssert.Contains(text, "A high performing HTTP(S) proxy server.");
-        StringAssert.Contains(text, "50,027");
+        Assert.IsFalse(
+            MarkdownRpsFigureRegex().IsMatch(text),
+            "website/index.md chart caption must not pin a '**N,NNN** requests per second' figure.");
         StringAssert.Contains(text, "non-commercial use only");
         Assert.IsFalse(text.Contains("Commercial use needs a separate arrangement", StringComparison.Ordinal));
     }
@@ -181,7 +187,40 @@ public partial class DocsStructureTests
             "HomeHeroDemo.vue"));
         StringAssert.Contains(vue, "The first run installs a root certificate");
         StringAssert.Contains(vue, "/docs/security");
-        StringAssert.Contains(vue, "50,027");
+        Assert.IsTrue(
+            VueRpsFigureRegex().IsMatch(vue),
+            "HomeHeroDemo.vue must state the published '<strong>N,NNN</strong> requests/second' figure.");
+    }
+
+    /// <summary>
+    ///     Chart captions state how to read RPS and point at the named comparison. They do not pin a
+    ///     throughput figure that goes stale on the next suite run. The hero note is the one surface
+    ///     that still states a figure, and it has to keep the Vue shape.
+    /// </summary>
+    [TestMethod]
+    public void ChartCaptions_DefineRpsWithoutPinningAFigure()
+    {
+        var index = File.ReadAllText(Path.Combine(DocsRepository.Root, "website", "index.md"));
+        var readme = File.ReadAllText(Path.Combine(DocsRepository.Root, "README.md"));
+        var performance = File.ReadAllText(Path.Combine(
+            DocsRepository.Root, "website", "docs", "performance.md"));
+        var hero = File.ReadAllText(Path.Combine(
+            DocsRepository.Root, "website", ".vitepress", "theme", "components", "HomeHeroDemo.vue"));
+
+        StringAssert.Contains(readme, ChartCaption);
+        StringAssert.Contains(
+            readme,
+            "[Performance](https://github.com/justcoding121/titanium-web-proxy/wiki/Performance)");
+        StringAssert.Contains(index, ChartCaption);
+        StringAssert.Contains(index, "[Performance](/docs/performance)");
+        Assert.IsFalse(MarkdownRpsFigureRegex().IsMatch(readme), "README.md pins a throughput figure.");
+        Assert.IsFalse(MarkdownRpsFigureRegex().IsMatch(index), "website/index.md pins a throughput figure.");
+        Assert.IsFalse(
+            MarkdownRpsFigureRegex().IsMatch(performance),
+            "website/docs/performance.md pins a throughput figure.");
+        Assert.IsTrue(
+            VueRpsFigureRegex().IsMatch(hero),
+            "HomeHeroDemo.vue must state the published '<strong>N,NNN</strong> requests/second' figure.");
     }
 
     [TestMethod]
@@ -224,6 +263,66 @@ public partial class DocsStructureTests
         Assert.AreEqual(0, hits.Count, "Peer product names: " + string.Join(", ", hits));
     }
 
+    [TestMethod]
+    public void PerformanceCharts_EveryReferencedImageExistsOnDisk()
+    {
+        // The charts are replaced as a pair when the layout changes, so a rename that misses one
+        // markdown reference ships a broken image on the README, the home page, or the site.
+        var pages = new[]
+        {
+            Path.Combine(DocsRepository.Root, "README.md"),
+            Path.Combine(DocsRepository.Root, "website", "index.md"),
+            Path.Combine(DocsRepository.Root, "website", "docs", "performance.md"),
+        };
+
+        var failures = new List<string>();
+        foreach (var page in pages)
+        {
+            var text = File.ReadAllText(page);
+            var pageDir = Path.GetDirectoryName(page)!;
+            foreach (Match match in MarkdownImageRegex().Matches(text))
+            {
+                var target = match.Groups["path"].Value;
+                if (target.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var resolved = Path.GetFullPath(Path.Combine(pageDir, target));
+                if (!File.Exists(resolved))
+                {
+                    failures.Add($"{Path.GetRelativePath(DocsRepository.Root, page)}: {target} does not exist.");
+                }
+            }
+        }
+
+        Assert.AreEqual(0, failures.Count, string.Join("\n", failures));
+    }
+
+    [TestMethod]
+    public void PerformanceCharts_UseTheBenchmarkAndPracticalFamilies()
+    {
+        // Both charts exist per OS and both are referenced, so a reader can tell the protocol
+        // benchmark apart from the practical body-size chart.
+        foreach (var os in new[] { "linux", "windows", "macos" })
+        {
+            foreach (var family in new[] { "rps-benchmark", "rps-practical" })
+            {
+                var image = Path.Combine(DocsRepository.Root, "wiki", "images", $"{family}-{os}.png");
+                Assert.IsTrue(File.Exists(image), $"{family}-{os}.png is missing.");
+            }
+        }
+
+        var performance = File.ReadAllText(Path.Combine(
+            DocsRepository.Root, "website", "docs", "performance.md"));
+        StringAssert.Contains(performance, "rps-benchmark-windows.png");
+        StringAssert.Contains(performance, "rps-benchmark-linux.png");
+        StringAssert.Contains(performance, "rps-benchmark-macos.png");
+        Assert.IsFalse(
+            performance.Contains("rps-practical-heavier-", StringComparison.Ordinal),
+            "website/docs/performance.md still references the retired heavier chart family.");
+    }
+
     private static string Body(string text)
     {
         _ = FrontMatter(text);
@@ -254,6 +353,18 @@ public partial class DocsStructureTests
 
     [GeneratedRegex(@"href=""(/docs/[^""]+)"">Learn more")]
     private static partial Regex PillarLinkRegex();
+
+    /// <summary>Markdown image form: <c>![alt](path)</c>.</summary>
+    [GeneratedRegex(@"!\[[^\]]*\]\((?<path>[^)\s]+)")]
+    private static partial Regex MarkdownImageRegex();
+
+    /// <summary>Markdown form of a pinned point: <c>**38,559** requests per second</c>.</summary>
+    [GeneratedRegex(@"\*\*(\d{1,3}(?:,\d{3})+)\*\* requests per second")]
+    private static partial Regex MarkdownRpsFigureRegex();
+
+    /// <summary>Vue form of the published point: <c>&lt;strong&gt;38,559&lt;/strong&gt; requests/second</c>.</summary>
+    [GeneratedRegex(@"<strong>(\d{1,3}(?:,\d{3})+)</strong> requests/second")]
+    private static partial Regex VueRpsFigureRegex();
 
     [GeneratedRegex(@"YARP|nginx|HAProxy|Envoy|Traefik|Caddy|Squid|Fiddler|Charles|mitmproxy", RegexOptions.IgnoreCase)]
     private static partial Regex PeerProxyNameRegex();

@@ -79,13 +79,60 @@ Do **not** run full `compare-product` on every develop PR. Thresholds change onl
 | Beta / stable publish | push to `beta`/`stable` | Linux `compare-editions` + parallel `compare-spot` ([`run-spot-matrix.ps1`](run-spot-matrix.ps1)) | ~60 min wall |
 | Pre-wiki smoke (required) | after Core / harness changes | **`compare-product-smoke`** Linux **2** comparison-group shards (`repeats=1`) before full product | ~30–60 min |
 | Release / wiki refresh | release SHA | `compare-product` reverse, `compare-bodies`, `post`, `lossy`, `arch`, `tls-cost`, `grpc`, both WebSocket modes, and `compare-saturation` (median of 3) via the [RPS suite](../../.github/workflows/rps-suite.yml) on Win/Linux/macOS. TWP MITM arms stay on Linux, in the same product job as that row's reverse peers. `compare-editions` is Linux only | ~5h wall on a Free account when macOS runs |
-| Unary gRPC | as needed | `compare-grpc` on Win/Linux/macOS (H2 TLS and H2 TLS→h2c) | ~20–50 min |
+| Unary gRPC | as needed | `compare-grpc` on Win/Linux/macOS (H2 TLS and H2 TLS→h2c, plus server-stream and bidi-stream) | ~20–50 min |
 | WebSocket dual-TLS / RFC 8441 | as needed | `compare-ws-h1tls` / `compare-ws-h2` on Win/Linux/macOS | ~15–40 min each |
 | Heavier wiki tables | as needed | `compare-bodies`, `post`, `lossy`, `arch`, `tls-cost`, and `compare-saturation` on all three OS | one row per job |
+| Bulk / SSE / headers | as needed | `compare-bulk` (c=32), `compare-sse`, `compare-headers` on Win/Linux/macOS | ~20–45 min each |
+| Opaque tunnels | as needed | `compare-tunnels` (HTTP/1.1 CONNECT, SOCKS5, MASQUE CONNECT-UDP; library + shipped CLI) | ~15–30 min |
+| Scale / chaos (Tier 3) | nightly, pre-release | `compare-scale` (2,048-connection mass, abort storm, `Expect: 100-continue`) at c=64, **one** repeat | ~30–60 min |
+
+### Shipped-CLI H2/H3 reverse arms
+
+`twp-cli-reverse-http2` and `twp-cli-reverse-http3-cleartext` run as ordinary rows. They were
+previously blocked because `titanium run` with a `forwardHost` listener advertised `h2`/`h3` in ALPN
+and then served HTTP/1 bytes on the same connection, so a conforming client aborted with
+`PROTOCOL_ERROR` and the arm measured 0 RPS.
+
+The cause was the origin scheme, not the ALPN offer. A TLS-terminating `forwardHost` listener always
+spoke **cleartext** to its origin, so an HTTPS origin was sent HTTP/1: the client ALPN and the origin
+leg then disagreed, and the listener either answered an advertised `h2` with HTTP/1 bytes or (against
+an H1-only origin) refused to offer `h2` at all, which a `RequestVersionExact = 2.0` client reports as
+`tlsv1 alert no application protocol`.
+
+`listeners[].forwardHttps: true` selects the re-encrypting shape (`ForwardCleartext = false`), so the
+origin leg keeps its own TLS and its own ALPN and `h2` stays negotiable end to end. The default is
+unchanged, so no existing file means anything different. Verified on a local x64 Linux test host at c=8, one rep:
+`twp-cli-reverse-http2` 49,361 RPS and `twp-cli-reverse-http3-cleartext` 30,853 RPS, both at
+`0.0000` errors.
+
 
 ### One job per wiki row
 
-Dispatch the [RPS suite](../../.github/workflows/rps-suite.yml) once per mode. Its prep job lists the comparison groups (`--print-groups`) and each group becomes one job per OS, so a wiki row's peers stay on the same VM while no single job can run for hours. On Linux, that product job also runs MITM Lite and Full, so Lite÷Reverse stays same-VM. Windows and macOS product jobs drop `twp-mitm-*`. `compare-saturation` stays one job per OS, because saturation compares proxy arms against `origin-direct` from the same run. `compare-editions` is one Linux job per wiki row (feature arm plus its baseline). Address a row by its group key (`--arm-shard h1c-h1c`), not by an `i/n` index, so a re-run measures the same row even if a peer install fails. `i/n` remains for the smoke modes.
+Dispatch the [RPS suite](../../.github/workflows/rps-suite.yml) once per mode. Its prep job lists the comparison groups (`--print-groups`) and each group becomes one job per OS, so a wiki row's peers stay on the same VM while no single job can run for hours. On Linux, that product job also runs MITM Lite and Full, so Lite÷Reverse stays same-VM. Windows and macOS product jobs drop `twp-mitm-*`. `compare-saturation` stays one job per OS, because saturation compares proxy arms against `origin-direct` from the same run. `compare-editions` is one Linux job per wiki row (feature arm plus its baseline); its Windows and macOS legs run only the cross-OS CLI rows (`edition-cli-h1`, `edition-cli-tls`, `edition-route`), because every other edition row needs a Linux-only native or a Plus/Intercept feature arm. Address a row by its group key (`--arm-shard h1c-h1c`), not by an `i/n` index, so a re-run measures the same row even if a peer install fails. `i/n` remains for the smoke modes and for exotic tier batching.
+
+### Tiers (`--tier core|exotic|all`)
+
+A tier is a **partition** of a mode's wiki rows, not a ranking. For every mode, `core ∪ exotic` is every group key the probe can emit and `core ∩ exotic` is empty, so a `core` run and a `core ∪ exotic` pair of runs cover the same rows. `--tier` is applied in `RampOrchestrator.ListArms` **before** `--arm-shard`, and in `ListArmGroups`, so `i/n` batching and `--print-groups` always describe the same rows; `validate-arm-shards.ps1` asserts the partition, the disjointness, and the batching coverage locally.
+
+| Mode | `core` groups | `exotic` groups |
+|---|---:|---:|
+| `compare-product` | 14 | 12 |
+| `compare-saturation` | 4 | 0 |
+| `compare-bodies` | 4 | 12 |
+| `compare-post` | 4 | 4 |
+| `compare-arch` | 10 | 8 |
+| `compare-lossy` | 3 | 5 |
+| `compare-tls-cost` | 2 | 1 |
+| `compare-grpc` | 2 | 0 |
+| `compare-ws-h1tls` | 1 | 0 |
+| `compare-ws-h2` | 1 | 0 |
+| `compare-editions` | 19 | 21 |
+
+`core` is the headline set the published tables read: the H1/H2/H3 protocol matrix in `compare-product`, the 256 KiB GET and 64 KiB POST rows for H1·TLS→H1, H2·TLS→H1, H2·TLS→H2·TLS and H3→H1, the slow-consumer/early-response/duplex rows for those wires, the three TCP lossy rows, the tiny keep-alive and new-connection TLS-cost rows, and the nineteen active edition rows. Everything else is `exotic`. A mode with no core list (`compare-product-smoke`, `compare-spot`, `compare-ceiling`, …) is wholly core, so it is reachable under every tier and never silently dropped.
+
+The suite picks concurrency and repeats from the tier when the dispatch leaves them empty: `8,16,32,64` for `compare-saturation`, `64` once for `exotic`, and `16,64` at three repeats for `core`/`all`. Exotic keys are additionally **shard-batched** into `1/N..N/N` (`N = min(6, key count)`) so one OS leg covers several long-tail rows on a 60-minute VM instead of one VM per row. Those batch legs name their artifacts `shard-<i>-of-<n>`, which is what the aggregate job checks and what `rps-saturation.yml` writes.
+
+`compare-editions` row sharding also keeps each wiki row atomic: `i/n` assigns whole rows and unions their arms, so a feature arm never lands on a shard without the baseline it is divided by.
 
 A single-row leg times out after 60 minutes of ramp and 75 minutes overall, so a wedged macOS VM costs one of the five slots for about an hour instead of six. Each leg uploads a `leg-status.json` (overwritten on re-run) and the suite's aggregate job fails unless every row reports success on every OS that mode runs. `compare-editions` is Linux only, so a skipped Windows or macOS job does not fail that suite.
 
@@ -98,7 +145,13 @@ macOS `.NET 11` only negotiates TLS 1.3 through `System.Net.Security.UseNetworkF
 1. A hard concurrency ceiling of roughly one or two concurrent TLS 1.3 handshakes per process, which stalls `SslStream` handshakes under the RPS ladder.
 2. An unauthenticated Kestrel crash (`NullReferenceException` in `SafeDeleteNwContext`) when a client sends a TCP RST.
 
-For 8.x.x RPS runs every arm/group whose **client or origin leg uses TCP TLS** is therefore skipped on macOS: `h1tls`, `h2tls`, `https-connect`, `grpc-unary`, `duplex-ws-h1tls` and `duplex-ws-h2`. Rows that stay green on macOS are pure cleartext TCP (`h1c`, `h2c`, `http-mitm`, `origin-direct`) and every HTTP/3 / QUIC row (`h3-h1c`, `h3-h2c`, `h3-h3`, `h1c-h3`, `h2c-h3`), because QUIC runs on `libmsquic` rather than the `Network.framework` `SslStream`.
+For 8.x.x RPS runs every arm/group whose **client leg uses TCP TLS** is still skipped on macOS by default: `h1tls`, `h2tls`, `https-connect`, `grpc-unary`, `duplex-ws-h1tls` and `duplex-ws-h2`. That block is now a conservative default about the *client* backend, not a statement that the origin cannot serve.
+
+**The origin leg was the harness's own fault, and is now fixed.** The probe sets `DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK=1` so the load generator can negotiate TLS 1.3, and every child inherited it — including the Kestrel **origin**. That put the origin on the backend with the 1-2 handshake ceiling, so at `c=64` the origin stopped completing handshakes and every `h2tls-h2tls` / `h2tls-h2tls-lossy` row measured **0 RPS at 100% errors for Titanium, HAProxy, and YARP alike**. The proxy was never the failing component; a row whose every peer fails together is a harness defect, not a peer comparison.
+
+The origin child is now started with that variable at `0` (`ChildProcessStack.OriginChildEnv`), which keeps Kestrel on Secure Transport, and the origin listener pins **TLS 1.2** there (`TitaniumCliHost.OriginSslProtocol` via `OriginServer.OriginSslProtocols`) because Secure Transport has no TLS 1.3. HAProxy (`ssl-default-server-options`) and Envoy (`UpstreamTlsContext`) raise their upstream minimum to match through `TitaniumCliHost.OriginIsTls12Only`; nginx's `proxy_ssl` defaults already accept 1.2. The **client** leg keeps TLS 1.3, so what the load generator measures on its own connection is unchanged. `TWP_RPS_MACOS_ORIGIN_NETWORKFRAMEWORK=1` is the single escape hatch that puts the origin back on Network.framework for re-testing a .NET preview.
+
+With `TWP_RPS_ALLOW_MACOS_TLS13=1` the macOS leg now keeps the TCP TLS rows and serves them: `h2tls-h2tls` and `h2tls-h2tls-lossy` measure real throughput at `c=64` with `0%` errors instead of `0 RPS / 100%`. Rows that stay green on macOS without the flag are pure cleartext TCP (`h1c`, `h2c`, `http-mitm`, `origin-direct`) and every HTTP/3 / QUIC row (`h3-h1c`, `h3-h2c`, `h3-h3`, `h1c-h3`, `h2c-h3`), because QUIC runs on `libmsquic` rather than the `Network.framework` `SslStream`.
 
 The classification lives in one place, `ComparisonGroup.KeyUsesTcpTls` / `ArmUsesTcpTls`, so the probe's host filter, `--print-groups --for-os macos` (`--exclude-macos-tls13`), the [RPS suite](../../.github/workflows/rps-suite.yml) `macos_keys` matrix and the gate scripts all agree. A macOS leg whose shard is entirely TLS resolves to zero arms, prints `skip OK (blocked on macOS by upstream dotnet/runtime#138774)` and exits 0; the post-ramp gates print `skip OK` instead of `No CSV found`.
 

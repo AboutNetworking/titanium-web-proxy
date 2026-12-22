@@ -230,6 +230,18 @@ public sealed class InspectorSettings
     /// <summary>Offer HTTP/3 from Inspector to servers when this computer supports QUIC.</summary>
     public bool EnableHttp3 { get; set; } = true;
 
+    /// <summary>
+    /// Accept direct HTTP/3 proxy clients on the explicit listener (same-port UDP, with Alt-Svc).
+    /// Off by default. Distinct from <see cref="EnableHttp3"/>, which is HTTP/3 toward origin servers.
+    /// </summary>
+    public bool EnableExplicitHttp3 { get; set; }
+
+    /// <summary>
+    /// Use the managed TLS and QUIC stacks. On by default.
+    /// FIPS mode and <c>TITANIUM_MANAGED_STACK=0</c> (or <c>false</c>) force the platform stacks even when this is true.
+    /// </summary>
+    public bool UseManagedStack { get; set; } = true;
+
     /// <summary><c>Default</c>, <c>Tls12</c>, or <c>Legacy</c>. Outbound to servers only.</summary>
     public string OutboundTlsPreset { get; set; } = InspectorNetworkSettings.TlsDefault;
 
@@ -241,6 +253,12 @@ public sealed class InspectorSettings
     /// Empty means off. Windows only; other systems keep the list but do not send credentials.
     /// </summary>
     public string WinAuthHosts { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Optional keytab used by the Inspect Auth tab to decrypt Kerberos tickets for the selected session.
+    /// Null or empty leaves tickets encrypted.
+    /// </summary>
+    public string? AuthKeyTabPath { get; set; }
 
     /// <summary>
     /// When set, the user chose whether the Inspect headers pane is collapsed.

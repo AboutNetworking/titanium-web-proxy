@@ -96,34 +96,20 @@ internal static class MasqueTunnel
     }
 
     public static async Task RelayAsync(MasqueProxyEndPoint endPoint, ChannelReader<ReadOnlyMemory<byte>> inbound,
-        Stream body, Socket udp, ILogger logger, CancellationToken cancellationToken)
+        Stream body, Socket udp, ILogger logger, CancellationToken cancellationToken, ConnectUdpQuicSetup? quic = null,
+        IHttpDatagramChannel? transport = null)
     {
         using var relay = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var channel = new CapsuleDatagramChannel(inbound, body);
+        IHttpDatagramChannel channel = transport ?? new CapsuleDatagramChannel(inbound, body);
         var budget = new DatagramBudget(endPoint.Options.MaxDatagramsPerSecond, endPoint.Options.MaxBytesPerSecond);
         var idle = new IdleClock();
         var idleMs = (long)endPoint.Options.IdleTimeout.TotalMilliseconds;
-        var toTarget = StartClientToTarget(channel, payload =>
-        {
-            if (!budget.TryTake(payload.Length))
-            {
-                endPoint.CountDrop();
-                return;
-            }
-
-            idle.Touch();
-            try
-            {
-                udp.Send(payload);
-            }
-            catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
-            {
-                endPoint.CountDrop();
-                return;
-            }
-
-            endPoint.CountDatagram(fromClient: true);
-        }, relay.Token);
+        ConnectUdpQuic? terminated = quic is not null && udp.RemoteEndPoint is IPEndPoint target
+            ? new ConnectUdpQuic(target, quic)
+            : null;
+        var toTarget = terminated is null
+            ? StartClientToTargetAsync(channel, udp, endPoint, budget, idle, relay.Token)
+            : StartTerminating(channel, udp, endPoint, terminated, budget, idle, relay.Token);
         var toClient = ReceiveTargetAsync(endPoint, channel, udp, budget, idle, relay.Token);
         var writer = StartWriter(channel, relay.Token);
         var idleWatch = WatchIdleAsync(endPoint, idle, idleMs, relay);
@@ -138,11 +124,60 @@ internal static class MasqueTunnel
             // Closing the socket unblocks the receive loop.
         }
 
-        await Task.WhenAll(
-            ObserveRelayAsync(toTarget, logger),
-            ObserveRelayAsync(toClient, logger),
-            ObserveRelayAsync(writer, logger)).ConfigureAwait(false);
+        try
+        {
+            await Task.WhenAll(
+                ObserveRelayAsync(toTarget, logger),
+                ObserveRelayAsync(toClient, logger),
+                ObserveRelayAsync(writer, logger)).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (terminated is not null)
+            {
+                await terminated.DisposeAsync().ConfigureAwait(false);
+            }
+        }
     }
+
+    private static Task StartTerminating(IHttpDatagramChannel channel, Socket udp, MasqueProxyEndPoint endPoint,
+        ConnectUdpQuic quic, DatagramBudget budget, IdleClock idle, CancellationToken cancellationToken) =>
+        channel.RunClientToTargetAsync(async (payload, token) =>
+        {
+            if (!budget.TryTake(payload.Length))
+            {
+                endPoint.CountDrop();
+                return;
+            }
+
+            idle.Touch();
+            if (quic.Owns(payload.Span))
+            {
+                await quic.HandleAsync(payload, reply =>
+                {
+                    if (!channel.TryQueueToClient(reply.Span))
+                    {
+                        endPoint.CountDrop();
+                        return;
+                    }
+
+                    endPoint.CountDatagram(fromClient: false);
+                }, token).ConfigureAwait(false);
+                return;
+            }
+
+            try
+            {
+                await SendDatagramAsync(udp, payload, token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException or OperationCanceledException)
+            {
+                endPoint.CountDrop();
+                return;
+            }
+
+            endPoint.CountDatagram(fromClient: true);
+        }, cancellationToken).AsTask();
 
     private static async Task<IPAddress[]> ResolveHostAsync(MasqueProxyEndPoint endPoint, string host, ILogger logger,
         CancellationToken cancellationToken)
@@ -214,10 +249,51 @@ internal static class MasqueTunnel
         }
     }
 
-    private static Task StartClientToTarget(CapsuleDatagramChannel channel, DatagramSend send, CancellationToken cancellationToken) =>
-        channel.RunClientToTargetAsync(send, cancellationToken).AsTask();
+    /// <summary>
+    /// Client datagrams go out with <see cref="Socket.SendAsync(ReadOnlyMemory{byte}, SocketFlags, CancellationToken)"/>
+    /// so a pending receive on the same socket cannot stall the relay thread.
+    /// </summary>
+    private static Task StartClientToTargetAsync(IHttpDatagramChannel channel, Socket udp, MasqueProxyEndPoint endPoint,
+        DatagramBudget budget, IdleClock idle, CancellationToken cancellationToken) =>
+        channel.RunClientToTargetAsync(async (payload, token) =>
+        {
+            if (!budget.TryTake(payload.Length))
+            {
+                endPoint.CountDrop();
+                return;
+            }
 
-    private static Task StartWriter(CapsuleDatagramChannel channel, CancellationToken cancellationToken) =>
+            idle.Touch();
+            try
+            {
+                await SendDatagramAsync(udp, payload, token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException or OperationCanceledException)
+            {
+                endPoint.CountDrop();
+                return;
+            }
+
+            endPoint.CountDatagram(fromClient: true);
+        }, cancellationToken).AsTask();
+
+    /// <summary>One UDP datagram. The buffer is owned by the caller for the duration of the send.</summary>
+    private static async ValueTask SendDatagramAsync(Socket udp, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
+    {
+        var sent = 0;
+        while (sent < payload.Length)
+        {
+            var wrote = await udp.SendAsync(payload[sent..], SocketFlags.None, cancellationToken).ConfigureAwait(false);
+            if (wrote <= 0)
+            {
+                throw new SocketException((int)SocketError.ConnectionReset);
+            }
+
+            sent += wrote;
+        }
+    }
+
+    private static Task StartWriter(IHttpDatagramChannel channel, CancellationToken cancellationToken) =>
         channel.WriteQueuedAsync(cancellationToken).AsTask();
 
     private static async Task ObserveRelayAsync(Task task, ILogger logger)
@@ -236,7 +312,7 @@ internal static class MasqueTunnel
         }
     }
 
-    private static async Task ReceiveTargetAsync(MasqueProxyEndPoint endPoint, CapsuleDatagramChannel channel,
+    private static async Task ReceiveTargetAsync(MasqueProxyEndPoint endPoint, IHttpDatagramChannel channel,
         Socket udp, DatagramBudget budget, IdleClock idle, CancellationToken cancellationToken)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(CapsuleReader.DefaultMaxDatagramBytes);
@@ -250,8 +326,13 @@ internal static class MasqueTunnel
                     read = await udp.ReceiveAsync(buffer.AsMemory(0, CapsuleReader.DefaultMaxDatagramBytes),
                         cancellationToken).ConfigureAwait(false);
                 }
-                catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionReset or SocketError.MessageSize)
+                catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionReset
+                    or SocketError.ConnectionRefused
+                    or SocketError.HostUnreachable
+                    or SocketError.NetworkUnreachable
+                    or SocketError.MessageSize)
                 {
+                    // ICMP port-unreachable arrives as a receive error. The tunnel stays open.
                     endPoint.CountDrop();
                     continue;
                 }

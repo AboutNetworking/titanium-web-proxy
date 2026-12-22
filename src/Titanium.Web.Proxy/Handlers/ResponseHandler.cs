@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Security;
@@ -140,6 +141,17 @@ public partial class ProxyServer
         if (response.StatusCode == (int)HttpStatusCode.ProxyAuthenticationRequired)
             await Handle407ProxyAuthorization(args);
 
+        // Pass-through NTLM/Negotiate/Kerberos (Titanium is relaying a client↔origin handshake, not
+        // terminating it - including when EnableWinAuth is off): the origin just answered with a
+        // challenge, or the client sent a token, so this socket is now part of a connection-oriented
+        // handshake. Pin it to the session before anything can return it to the shared pool.
+        PinOriginConnectionForPassThroughAuth(args, response);
+
+        // A relayed token that the origin answered with another challenge is the extended-protection
+        // (channel binding) failure signature: the token was minted against a different TLS endpoint, so
+        // report it and flag the session instead of letting it look like a credential problem.
+        DetectMitmChannelBindingMismatch(args);
+
         // Validate wire framing (Content-Length/Transfer-Encoding ambiguity) before anything -
         // SetOriginalHeaders, BeforeResponse, body reads, forwarding, pooling - can observe
         // pre-normalization values. The proxy is the recipient of this origin response, so a
@@ -215,19 +227,36 @@ public partial class ProxyServer
             //  - a 401 from the origin server handled by NTLM/Negotiate (server authentication).
             // Any other re-request (e.g. user-initiated from the response handler) may target a
             // different destination, so it gets a fresh connection.
-            var keepConnectionForAuth = args.HttpClient.HasConnection &&
+            var keepConnectionForAuth = serverConnection != null &&
+                                        !args.HttpClient.OriginSocketUnusableAfterAuthChallenge &&
                                         ShouldReuseConnectionForAuthReRequest(response.StatusCode,
                                             serverWinAuthReRequest);
 
-            // Always drain the challenge response body from the current server connection first,
-            // so the connection is clean before it is reused or released.
-            // (Never release/pool a connection while its body is still on the wire.)
-            await args.ClearResponse(cancellationToken);
-
-            if (args.HttpClient.HasConnection && !keepConnectionForAuth)
+            if (args.HttpClient.OriginSocketUnusableAfterAuthChallenge)
             {
+                // The challenge arrived with "Connection: close": the socket is already being torn
+                // down, and Handle407ProxyAuthorization has released it. Draining a closing socket
+                // here is at best a needless blocking read, so just re-request on a fresh connection.
+                args.HttpClient.ClearConnection();
                 serverConnection = null;
-                await TcpConnectionFactory.Release(args.HttpClient.Connection);
+
+                // The challenge response is still bound to the exchanged (now discarded) socket. Drop
+                // it without draining, or ReceiveResponse - which no-ops while Response.StatusCode is
+                // already set - would hand the 407 back to the caller as the retry's answer.
+                args.HttpClient.Response = new Response();
+            }
+            else if (serverConnection != null)
+            {
+                // Always drain the challenge response body from the current server connection first,
+                // so the connection is clean before it is reused or released.
+                // (Never release/pool a connection while its body is still on the wire.)
+                await args.ClearResponse(cancellationToken);
+
+                if (!keepConnectionForAuth)
+                {
+                    serverConnection = null;
+                    await TcpConnectionFactory.Release(args.HttpClient.Connection);
+                }
             }
 
             var result = await HandleHttpSessionRequest(args, serverConnection,
@@ -264,7 +293,13 @@ public partial class ProxyServer
             response.ContentLength = response.Body.Length;
         }
 
-        await clientStream.WriteResponseAsync(response, cancellationToken);
+        // A body that is about to be copied verbatim and already has bytes buffered behind the origin headers
+        // leaves in the same write as the headers. Streaming compression, a body-write hook, or a body already
+        // sent take the unchanged path.
+        var deferResponseHeaders = response.OriginalHasBody && !response.IsBodySent && streamingCompression == null
+                                   && CanDeferResponseHeadersForBodyCopy(args.HttpClient.Connection.Stream,
+                                       args.IsFastPath);
+        await clientStream.WriteResponseAsync(response, deferResponseHeaders, cancellationToken);
         args.IsClientResponseCommitted = true;
 
         if (response.OriginalHasBody)
@@ -325,6 +360,14 @@ public partial class ProxyServer
             response.IsBodyReceived = true;
         }
     }
+
+    /// <summary>
+    ///     True when the client-bound response header block may be held for the body copy that follows: body bytes
+    ///     are already buffered on the origin stream (so the copy writes at once) and no per-piece body-write
+    ///     handler can delay the first write.
+    /// </summary>
+    private bool CanDeferResponseHeadersForBodyCopy(HttpStream originStream, bool isFastPath) =>
+        originStream.DataAvailable && (isFastPath || !ShouldCallBeforeResponseBodyWrite());
 
     /// <summary>
     ///     Waits for origin response status/headers under the effective response-header deadline,
@@ -436,7 +479,9 @@ public partial class ProxyServer
                 SocketError.ConnectionReset or SocketError.ConnectionAborted => "the connection was reset",
                 _ => ex is System.Security.Authentication.AuthenticationException
                     ? "the TLS handshake with the origin failed"
-                    : "the origin closed the connection before sending a response"
+                    : ex is FormatException
+                        ? "the origin closed the connection in the middle of the response headers"
+                        : "the origin closed the connection before sending a response"
             };
 
             args.GenericResponse(
@@ -502,6 +547,10 @@ public partial class ProxyServer
     {
         if (args.IsFastPath)
             return;
+
+        var responseHeaders = args.HttpClient.Response.Headers;
+        if (!responseHeaders.MitmRelayArmed && args.HttpClient.Response.HasRawHeaderCapture)
+            responseHeaders.ArmMitmRelayBaseline();
 
         // Staged ResponseHeaderSet/Remove from route transforms (null when unused).
         ReverseProxySessionDispatch.ApplyResponseTransforms(args);
@@ -870,6 +919,7 @@ public partial class ProxyServer
 
         TryUpdateHttp3CapabilityFromResponse(args);
         args.Timing?.MarkComplete();
+        RecordSessionAccessLog(args);
         return MaybeCloseClientAfterSeamlessRetryAsync(args);
     }
 
@@ -889,6 +939,59 @@ public partial class ProxyServer
         // Marked after the user event (rather than before) so that TotalDuration/ResponseDeliveryDuration
         // include any time spent in an AfterResponse handler, matching what a caller actually experienced.
         args.Timing?.MarkComplete();
+        RecordSessionAccessLog(args);
+    }
+
+    internal void RecordSessionAccessLog(SessionEventArgs args)
+    {
+        var sink = LiteAccessLogSink;
+        if (sink == null)
+            return;
+
+        var req = args.HttpClient.Request;
+        var resp = args.HttpClient.Response;
+        var elapsed = args.LiteAccessStarted == 0
+            ? args.Timing?.TotalDuration.TotalMilliseconds ?? 0d
+            : (Stopwatch.GetTimestamp() - args.LiteAccessStarted) * 1000d / Stopwatch.Frequency;
+        long bytesIn = req.ContentLength > 0 ? req.ContentLength : 0;
+        long bytesOut = resp.ContentLength > 0 ? resp.ContentLength : 0;
+        sink.Record(new Network.LiteAccessLogRecord(
+            DateTimeOffset.UtcNow,
+            req.Method ?? string.Empty,
+            string.IsNullOrEmpty(req.RequestUriString) ? "/" : req.RequestUriString,
+            ProtocolLabel(req.HttpVersion),
+            resp?.StatusCode ?? 0,
+            elapsed,
+            bytesIn,
+            bytesOut,
+            ReadSessionClientIp(args),
+            args.MatchedRoute?.Id,
+            args.MatchedRoute?.ClusterId,
+            args.UpstreamDestinationId,
+            args.ForwarderError == Abstractions.Diagnostics.ForwarderError.None ? null : args.ForwarderError.ToString(),
+            args.ProxyRequestId,
+            args.ProxyTraceId));
+    }
+
+    private static string ProtocolLabel(Version version) => version.Major switch
+    {
+        3 => "HTTP/3",
+        2 => "HTTP/2",
+        1 when version.Minor == 0 => "HTTP/1.0",
+        _ => "HTTP/1.1",
+    };
+
+    private static string? ReadSessionClientIp(SessionEventArgs args)
+    {
+        try
+        {
+            var address = args.ClientRemoteEndPoint.Address;
+            return address.IsIPv4MappedToIPv6 ? address.MapToIPv4().ToString() : address.ToString();
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or SocketException or InvalidOperationException)
+        {
+            return null;
+        }
     }
     internal bool ShouldCallBeforeResponseBodyWrite()
     {

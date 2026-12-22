@@ -17,6 +17,7 @@ using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Options;
 using Titanium.Web.Proxy.Network;
+using Titanium.Web.Proxy.Network.Quic;
 using Titanium.Web.Proxy.Network.Streams;
 using Titanium.Web.Proxy.Network.Tcp;
 using Titanium.Web.Proxy.Shared;
@@ -68,6 +69,15 @@ public partial class ProxyServer
             {
                 if (clientStream.IsClosed) return;
 
+                var flatUpstream = upstreamHttpProtocol ?? connectArgs?.UpstreamHttpProtocol;
+                if (Network.H1FlatWireRelay.IsConnectionEligible(this, endPoint, connectRequest, flatUpstream))
+                {
+                    var flatResult = await Network.H1FlatWireRelay.RunAsync(
+                        this, endPoint, clientStream, connectRequest, isHttps, cancellationToken);
+                    if (flatResult == Network.H1FlatLoopResult.Closed)
+                        return;
+                }
+
                 allowMitmUnchangedRecycle = false;
 
                 // Bounds the request line and header read together as one continuous window - not
@@ -86,6 +96,7 @@ public partial class ProxyServer
                     try
                     {
                         // read the request line (cancel returns a value; deadline timeout still throws)
+                        clientStream.PrepareRequestCapture();
                         var requestLineRead =
                             await clientStream.ReadRequestLineWithResultAsync(headerDeadline.Token);
                         if (requestLineRead.Cancelled)
@@ -132,6 +143,7 @@ public partial class ProxyServer
                             if (isHttps)
                                 preparedRequest.IsHttps = true;
 
+                            clientStream.AttachHeaderCapture(preparedRequest);
                             if (!await HeaderParser.TryReadHeadersAsync(clientStream, preparedRequest.Headers,
                                     headerDeadline.Token, clientStream.HeaderBudget(isRequest: true)))
                             {
@@ -139,6 +151,7 @@ public partial class ProxyServer
                                 return;
                             }
 
+                            clientStream.EndHeaderCapture();
                             headersAlreadyRead = true;
 
                             if (CanUseH1TerminateLite(endPoint, preparedRequest, Enable100ContinueBehaviour,
@@ -217,14 +230,19 @@ public partial class ProxyServer
 
                         // Read the request headers in to unique and non-unique header collections
                         // (skipped when preparedRequest already filled them above).
-                        if (!headersAlreadyRead
-                            && !await HeaderParser.TryReadHeadersAsync(clientStream, args.HttpClient.Request.Headers,
-                                headerDeadline.Token, clientStream.HeaderBudget(isRequest: true)))
+                        if (!headersAlreadyRead)
                         {
-                            args.Dispose();
-                            args = null;
-                            ThrowIfHeaderDeadlineTimedOut(headerDeadline);
-                            return;
+                            clientStream.AttachHeaderCapture(args.HttpClient.Request);
+                            var headersOk = await HeaderParser.TryReadHeadersAsync(clientStream, args.HttpClient.Request.Headers,
+                                headerDeadline.Token, clientStream.HeaderBudget(isRequest: true));
+                            clientStream.EndHeaderCapture();
+                            if (!headersOk)
+                            {
+                                args.Dispose();
+                                args = null;
+                                ThrowIfHeaderDeadlineTimedOut(headerDeadline);
+                                return;
+                            }
                         }
                     }
                     catch (Exception ex) when (ex is HeaderLimitsExceededException
@@ -604,6 +622,16 @@ public partial class ProxyServer
                             var stickyForwardUpstream =
                                 Routing.ReverseProxySessionDispatch.AllowsStickyForwardUpstream(this, args.ProxyEndPoint);
 
+                            // A socket pinned to another client session's NTLM/Negotiate handshake must never
+                            // be used here; that can only happen if a pin outlived its session, and reusing it
+                            // would send this client's request inside someone else's authenticated context.
+                            if (connection != null && connection.IsAuthenticationPinned
+                                && !ReferenceEquals(connection.PinnedClientConnection, args.ClientStream.Connection))
+                            {
+                                await TcpConnectionFactory.Release(connection, true);
+                                connection = null;
+                            }
+
                             if (connection != null)
                             {
                                 // Poll(0): non-blocking half-close check. Poll(1000) waited up to 1ms
@@ -744,6 +772,16 @@ public partial class ProxyServer
                             closeServerConnection = true;
                             return;
                         }
+                        catch (FormatException headerEx) when (!args.IsClientResponseCommitted
+                                                               && !args.HttpClient.Response.Locked
+                                                               && !cancellationTokenSource.IsCancellationRequested)
+                        {
+                            // A truncated origin header block (no colon, then FIN) is a failed response,
+                            // not a line the client should wait on. Answer 502 before the socket is torn down.
+                            closeServerConnection = true;
+                            await TryWriteOriginFailureResponseAsync(args, headerEx, cancellationToken);
+                            throw;
+                        }
                         catch (Exception originEx) when (ShouldAnswerOriginFailure(args, originEx,
                                                              cancellationTokenSource))
                         {
@@ -854,7 +892,7 @@ public partial class ProxyServer
                 // A known length is copied onto the HTTP/3 request stream, so the HTTP/1.1 socket
                 // stops at the next request line without holding the body. GET and HEAD have no body.
                 // Chunked and unknown lengths are still buffered so the framing is consumed exactly.
-                Func<System.Net.Quic.QuicStream, CancellationToken, Task>? copyBody = null;
+                Func<Http3QuicStream, CancellationToken, Task>? copyBody = null;
                 var h3Request = args.HttpClient.Request;
                 if (h3Request.HasBody && !h3Request.IsBodyRead
                     && h3Request.Method is not "GET" and not "HEAD"
@@ -1181,14 +1219,22 @@ public partial class ProxyServer
 
         // Transparent reverse tiny GET: send + receive + write without WinAuth / 1xx loop /
         // SetOriginalHeaders / BeforeResponse. Probe and no-interception servers hit this.
+        // An upstream hop that can challenge us (407) must not take this path: the relay below would
+        // hand the hop's own challenge to the client instead of authenticating to it.
         if (args.IsFastPath
             && !request.HasBody
             && !Enable100ContinueBehaviour
-            && !args.EnableWinAuth)
+            && !args.EnableWinAuth
+            && !UpstreamProxyAuthenticationConfigured)
         {
             await args.HttpClient.SendRequest(false, args.IsTransparent,
                 args.OriginHttpVersionPolicy ?? OriginHttpVersionPolicy, cancellationToken);
             args.Timing?.MarkRequestSent();
+
+            // Pass-through NTLM/Negotiate/Kerberos (client supplied Authorization token) is
+            // connection-oriented even with EnableWinAuth off: pin the socket before the exchange so
+            // it is never pooled between legs.
+            PinOriginConnectionForPassThroughAuth(args, null);
 
             // The fast path used to skip the response-header deadline entirely, so a stalled origin hung
             // the client forever even with ResponseHeaderTimeoutSeconds set. Only pay for the deadline when
@@ -1324,7 +1370,10 @@ public partial class ProxyServer
                 }
             }
 
-            await args.ClientStream.WriteResponseAsync(fastResponse, cancellationToken);
+            await args.ClientStream.WriteResponseAsync(fastResponse,
+                deferHeadersForBody: fastResponse.HasBody
+                                     && CanDeferResponseHeadersForBodyCopy(args.HttpClient.Connection.Stream, isFastPath: true),
+                cancellationToken);
             args.IsClientResponseCommitted = true;
 
             if (fastResponse.HasBody)
@@ -1363,8 +1412,20 @@ public partial class ProxyServer
 
         var body = request.CompressBodyAndUpdateContentLength();
 
+        // A request body that is already in memory, or already buffered behind the client headers, is sent in
+        // the same write as the request headers. Expect: 100-continue, multipart observers, and a body-write
+        // hook (which can pause before the first write) keep the headers separate.
+        var deferRequestHeaders = request.HasBody && !request.ExpectContinue
+                                  && (request.IsBodyRead || args.ClientStream.DataAvailable)
+                                  && !(args.HasMulipartEventSubscribers && request.IsMultipartFormData)
+                                  && (args.IsFastPath || request.IsBodyRead || !ShouldCallBeforeRequestBodyWrite());
+
         await args.HttpClient.SendRequest(Enable100ContinueBehaviour, args.IsTransparent,
-            args.OriginHttpVersionPolicy ?? OriginHttpVersionPolicy, cancellationToken);
+            args.OriginHttpVersionPolicy ?? OriginHttpVersionPolicy, deferRequestHeaders, cancellationToken);
+
+        // See the fast-path call above: a pass-through connection-oriented auth leg pins this socket
+        // to the client session before any response can return it to the pool.
+        PinOriginConnectionForPassThroughAuth(args, null);
 
         // If a successful 100 continue request was made, inform that to the client and reset response
         if (request.ExpectationSucceeded)

@@ -6,7 +6,9 @@ using System.Net.Quic;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.Logging;
+using Titanium.Web.Proxy.Network.Quic;
 using Titanium.Web.Proxy.Options;
+using FrameCodec = Titanium.Http3.Http3FrameCodec;
 
 namespace Titanium.Web.Proxy.Http3;
 
@@ -26,13 +28,13 @@ internal sealed class Http3Frame
     ///     buffering, not a single HTTP/3 DATA frame. 4 MiB covers legitimate frames without
     ///     renting an attacker-chosen length.
     /// </summary>
-    internal const long DefaultMaxPayloadBytes = 4 * 1024 * 1024;
+    internal const long DefaultMaxPayloadBytes = FrameCodec.DefaultMaxPayloadBytes;
 
     /// <summary>
     ///     Declared lengths above this are rented as data arrives, starting at this size, so a peer
     ///     that advertises a huge length and sends nothing cannot reserve the full cap up front.
     /// </summary>
-    internal const int ProgressiveRentChunkBytes = 256 * 1024;
+    internal const int ProgressiveRentChunkBytes = FrameCodec.ProgressiveRentChunkBytes;
 
     /// <summary>Last payload rent size on the progressive path. Tests read this; production does not branch on it.</summary>
     internal static int TestLastRentBytes { get; set; }
@@ -42,7 +44,7 @@ internal sealed class Http3Frame
     ///     A payload no larger than this is forwarded in one step. Only a larger payload is sliced.
     ///     This is not the HEADERS+DATA coalesce threshold (that stays 16 KiB).
     /// </summary>
-    internal const int RelayUnitBytes = 16 * 1024;
+    internal const int RelayUnitBytes = FrameCodec.RelayUnitBytes;
 
     /// <summary>
     ///     Payload byte cap for one frame. HEADERS (including trailers) use
@@ -52,10 +54,13 @@ internal sealed class Http3Frame
     ///     QPACK the compressed size bounds expansion for compliant peers.
     /// </summary>
     internal static long PayloadLimitForFrameType(ulong frameType, long fieldSectionLimit, long dataFrameLimit) =>
-        frameType == Http3FrameType.Headers ? fieldSectionLimit : dataFrameLimit;
+        FrameCodec.PayloadLimitForFrameType(frameType, fieldSectionLimit, dataFrameLimit);
 
     public ulong Type { get; }
     public ReadOnlyMemory<byte> Payload { get; }
+
+    internal static Http3Frame FromRented(ulong type, byte[] rented, int length) =>
+        new(type, rented.AsMemory(0, length), rented);
 
     private Http3Frame(ulong type, ReadOnlyMemory<byte> payload, byte[]? rented)
     {
@@ -97,17 +102,60 @@ internal sealed class Http3Frame
             .ConfigureAwait(false);
     }
 
-    /// <summary>Reads the type and length varints. Null on a clean end of stream before the type.</summary>
+    /// <summary>
+    ///     Bytes in the reusable frame-header scratch. A frame header is two variable-length integers of at most eight
+    ///     bytes each, so sixteen is the whole header; 256 leaves room for a caller that decodes several headers in a row
+    ///     without paying a rent for each one. It stays far under the small-object threshold.
+    /// </summary>
+    internal const int HeaderScratchBytes = 256;
+
+    [ThreadStatic]
+    private static byte[]? t_headerScratch;
+
+    // The scratch is taken out of the thread-local slot for the duration of a call and put back after it, so two reads
+    // that interleave on one thread never share a buffer even when a continuation resumes on the other thread.
+    private static byte[] TakeHeaderScratch()
+    {
+        byte[]? held = t_headerScratch;
+        t_headerScratch = null;
+        return held ?? GC.AllocateUninitializedArray<byte>(HeaderScratchBytes);
+    }
+
+    private static void ReturnHeaderScratch(byte[] buffer)
+    {
+        if (buffer.Length == HeaderScratchBytes)
+        {
+            t_headerScratch ??= buffer;
+        }
+    }
+
+    /// <summary>
+    ///     Reads the type and length varints. Null on a clean end of stream before the type.
+    ///     <para>
+    ///         The two integers are decoded through a reusable thread-local buffer, so a frame header costs no
+    ///         <see cref="System.Buffers.ArrayPool{T}" /> rent at all. The previous shape rented an eight-byte array
+    ///         twice per frame, which was the largest single source of rents on a bridge that carries three frames per
+    ///         request.
+    ///     </para>
+    /// </summary>
     internal static async ValueTask<FrameHeader?> ReadFrameHeaderAsync(Stream stream, CancellationToken cancellationToken)
     {
-        var frameType = await Http3VarInt.ReadAsync(stream, cancellationToken).ConfigureAwait(false);
-        if (frameType is null) return null;
+        byte[] scratch = TakeHeaderScratch();
+        try
+        {
+            var frameType = await Http3VarInt.ReadAsync(stream, scratch, cancellationToken).ConfigureAwait(false);
+            if (frameType is null) return null;
 
-        var payloadLength = await Http3VarInt.ReadAsync(stream, cancellationToken).ConfigureAwait(false)
-            ?? throw new Http3ConnectionException(Http3ErrorCode.FrameError, "Unexpected end of stream reading frame length.");
-        if (payloadLength > long.MaxValue)
-            throw new Http3ConnectionException(Http3ErrorCode.FrameError, "HTTP/3 frame length does not fit.");
-        return new FrameHeader { Type = frameType.Value, Length = (long)payloadLength };
+            var payloadLength = await Http3VarInt.ReadAsync(stream, scratch, cancellationToken).ConfigureAwait(false)
+                ?? throw new Http3ConnectionException(Http3ErrorCode.FrameError, "Unexpected end of stream reading frame length.");
+            if (payloadLength > long.MaxValue)
+                throw new Http3ConnectionException(Http3ErrorCode.FrameError, "HTTP/3 frame length does not fit.");
+            return new FrameHeader { Type = frameType.Value, Length = (long)payloadLength };
+        }
+        finally
+        {
+            ReturnHeaderScratch(scratch);
+        }
     }
 
     /// <summary>Reads a payload whose header was already consumed. Enforces <paramref name="maxPayloadBytes"/>.</summary>
@@ -133,9 +181,7 @@ internal sealed class Http3Frame
     ///     trailers and hooks stay under the frame cap.
     /// </summary>
     internal static bool StreamsPastFrameCap(ulong frameType, long length, long frameCap, bool captureWholeFrame)
-        => !captureWholeFrame
-           && frameType == Http3FrameType.Data
-           && length > (frameCap > 0 ? frameCap : DefaultMaxPayloadBytes);
+        => FrameCodec.StreamsPastFrameCap(frameType, length, frameCap, captureWholeFrame);
 
     /// <summary>
     ///     Copies a DATA payload in slices without renting the declared length. Used by the no-hook
@@ -194,12 +240,18 @@ internal sealed class Http3Frame
             {
                 if (offset == capacity)
                 {
-                    var next = Math.Min(length, capacity * 2);
+                    // Above the progressive chunk the next rent is the exact need. Doubling from there rented 512 KiB,
+                    // 1 MiB, and 2 MiB on the way to a 4 MiB DATA frame, and each of those is above the 85,000-byte
+                    // large-object threshold: a bulk cell paid for several large-object arrays per frame and left the
+                    // discarded ones for the collector.
+                    var next = capacity < ProgressiveRentChunkBytes * 2
+                        ? Math.Min(length, capacity * 2)
+                        : length;
                     var bigger = ArrayPool<byte>.Shared.Rent(next);
                     Buffer.BlockCopy(rented, 0, bigger, 0, offset);
                     ArrayPool<byte>.Shared.Return(rented);
                     rented = bigger;
-                    capacity = next;
+                    capacity = bigger.Length;
                 }
 
                 var read = await stream.ReadAsync(rented.AsMemory(offset, Math.Min(capacity, length) - offset),
@@ -224,7 +276,7 @@ internal sealed class Http3Frame
     ///     Coalesces the VarInt header (and small payloads) into a single socket write —
     ///     single-span header flush pattern (VarInt header + small payload coalesced into one write).
     ///     When <paramref name="completeWrites"/> is true and <paramref name="stream"/> is a
-    ///     <see cref="QuicStream"/>, STREAM data and FIN share one MsQuic write. Callers must still
+    ///     <see cref="Http3QuicStream"/>, STREAM data and FIN share one MsQuic write. Callers must still
     ///     <c>FlushAsync</c> (Darwin skip-Flush is banned).
     /// </summary>
     public static ValueTask WriteAsync(
@@ -247,14 +299,9 @@ internal sealed class Http3Frame
         if (payload.Length <= 256)
         {
             var rented = ArrayPool<byte>.Shared.Rent(headerCap + payload.Length);
-            var typeLen = Http3VarInt.Write(rented, frameType);
-            var lengthLen = Http3VarInt.Write(rented.AsSpan(typeLen), (ulong)payload.Length);
-            var headerLen = typeLen + lengthLen;
-            if (!payload.IsEmpty)
-                payload.Span.CopyTo(rented.AsSpan(headerLen));
-            var total = headerLen + payload.Length;
+            var total = FrameCodec.Write(rented, frameType, payload.Span);
             // Always await before ArrayPool.Return. Returning on IsCompletedSuccessfully without
-            // consuming the ValueTask let QuicStream/MsQuic keep the Memory while the next frame
+            // consuming the ValueTask let Http3QuicStream/MsQuic keep the Memory while the next frame
             // Rent reused the same array — H3_FRAME_ERROR on streamed H3 bodies (≥16 KiB chunks /
             // H3→H2 above the 8 KiB origin buffer). Introduced by e781b009 ValueTask fast-path.
             return AwaitWriteAndReturnAsync(
@@ -277,7 +324,7 @@ internal sealed class Http3Frame
 
     /// <summary>
     ///     Copies the frame into <paramref name="scratch"/> and does not release it until the
-    ///     <see cref="QuicStream"/> write has been consumed. Sync completion calls <c>GetResult</c>
+    ///     <see cref="Http3QuicStream"/> write has been consumed. Sync completion calls <c>GetResult</c>
     ///     before release so MsQuic cannot still hold the memory (the e781b009 ArrayPool bug).
     ///     A second write while this one is in flight must not call <see cref="Http3FrameScratch.TryAcquire"/>
     ///     successfully; callers fall back to <see cref="ArrayPool{T}"/>.
@@ -294,12 +341,7 @@ internal sealed class Http3Frame
         try
         {
             var span = scratch.Buffer.AsSpan();
-            var typeLen = Http3VarInt.Write(span, frameType);
-            var lengthLen = Http3VarInt.Write(span.Slice(typeLen), (ulong)payload.Length);
-            var headerLen = typeLen + lengthLen;
-            if (!payload.IsEmpty)
-                payload.Span.CopyTo(span.Slice(headerLen));
-            total = headerLen + payload.Length;
+            total = FrameCodec.Write(span, frameType, payload.Span);
         }
         catch
         {
@@ -358,9 +400,8 @@ internal sealed class Http3Frame
         var headerBytes = ArrayPool<byte>.Shared.Rent(headerCap);
         try
         {
-            var typeLen = Http3VarInt.Write(headerBytes, frameType);
-            var lengthLen = Http3VarInt.Write(headerBytes.AsSpan(typeLen), (ulong)payload.Length);
-            await stream.WriteAsync(headerBytes.AsMemory(0, typeLen + lengthLen), cancellationToken)
+            var headerLen = FrameCodec.WriteHeader(headerBytes, frameType, (ulong)payload.Length);
+            await stream.WriteAsync(headerBytes.AsMemory(0, headerLen), cancellationToken)
                 .ConfigureAwait(false);
             await WriteBufferAsync(stream, payload, completeWrites, cancellationToken)
                 .ConfigureAwait(false);
@@ -399,22 +440,8 @@ internal sealed class Http3Frame
         const int headerCap = 16;
         var total = headerCap + headersPayload.Length + headerCap + dataPayload.Length;
         var rented = ArrayPool<byte>.Shared.Rent(total);
-        var o = 0;
-        o += Http3VarInt.Write(rented.AsSpan(o), Http3FrameType.Headers);
-        o += Http3VarInt.Write(rented.AsSpan(o), (ulong)headersPayload.Length);
-        if (!headersPayload.IsEmpty)
-        {
-            headersPayload.Span.CopyTo(rented.AsSpan(o));
-            o += headersPayload.Length;
-        }
-
-        o += Http3VarInt.Write(rented.AsSpan(o), Http3FrameType.Data);
-        o += Http3VarInt.Write(rented.AsSpan(o), (ulong)dataPayload.Length);
-        if (!dataPayload.IsEmpty)
-        {
-            dataPayload.Span.CopyTo(rented.AsSpan(o));
-            o += dataPayload.Length;
-        }
+        var o = FrameCodec.Write(rented, Http3FrameType.Headers, headersPayload.Span);
+        o += FrameCodec.Write(rented.AsSpan(o), Http3FrameType.Data, dataPayload.Span);
 
         // Same ValueTask-consume-before-Return rule as WriteAsync (see comment there).
         return AwaitWriteAndReturnAsync(
@@ -422,10 +449,10 @@ internal sealed class Http3Frame
             rented);
     }
 
-#pragma warning disable CA1416 // QuicStream.WriteAsync(completeWrites) is gated on the runtime stream type.
+#pragma warning disable CA1416 // Http3QuicStream.WriteAsync(completeWrites) is gated on the runtime stream type.
     /// <summary>
     ///     When <paramref name="completeWrites"/> is set, pack STREAM payload + FIN on
-    ///     <see cref="QuicStream"/>; other streams ignore the flag (unit tests use MemoryStream).
+    ///     <see cref="Http3QuicStream"/>; other streams ignore the flag (unit tests use MemoryStream).
     /// </summary>
     private static ValueTask WriteBufferAsync(
         Stream stream,
@@ -433,7 +460,7 @@ internal sealed class Http3Frame
         bool completeWrites,
         CancellationToken cancellationToken)
     {
-        if (completeWrites && stream is QuicStream quic)
+        if (completeWrites && stream is Http3QuicStream quic)
             return quic.WriteAsync(buffer, completeWrites: true, cancellationToken);
         return stream.WriteAsync(buffer, cancellationToken);
     }

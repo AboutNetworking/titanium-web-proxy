@@ -63,6 +63,8 @@ internal static class RunCommand
         var serviceMode = ParseServiceMode(args);
         var watch = ParseWatch(args);
         var zoneOverride = ParseZone(args);
+        var managedStackOverride = ParseManagedStack(args);
+        var linuxTransportOverride = ParseLinuxTransport(args);
         var serviceName = ParseServiceName(args) ?? Service.ServiceDefaults.DefaultServiceName;
 
         if (serviceMode && OperatingSystem.IsWindows())
@@ -71,7 +73,7 @@ internal static class RunCommand
                 .ConfigureAwait(false);
         }
 
-        return await ExecuteCoreAsync(configPath, verbose, serviceMode, CancellationToken.None, watch, zoneOverride)
+        return await ExecuteCoreAsync(configPath, verbose, serviceMode, CancellationToken.None, watch, zoneOverride, managedStackOverride, linuxTransportOverride)
             .ConfigureAwait(false);
     }
 
@@ -82,7 +84,9 @@ internal static class RunCommand
         bool serviceMode,
         CancellationToken stoppingToken,
         bool watch = false,
-        string? zoneOverride = null)
+        string? zoneOverride = null,
+        bool? managedStackOverride = null,
+        LinuxTransportMode? linuxTransportOverride = null)
     {
         // Hashed before the load: if the file is replaced in between (a ConfigMap swap while the pod starts), the run
         // loads the newer content but reports the older hash, and the check after the watcher starts reloads it.
@@ -151,6 +155,9 @@ internal static class RunCommand
         proxy.CertificateManager.ApplyFastColdStartLeafSettings();
         ZstdCodecRegistration.RegisterIfConfigured(loaded.Config.Server?.ResponseCompression);
         ServerConfigApplier.Apply(proxy, loaded.Config.Server);
+        ServerConfigApplier.ApplyOriginHttpVersionDefault(proxy, loaded.Config);
+        ApplyManagedStackOverride(proxy, managedStackOverride);
+        ApplyLinuxTransportOverride(proxy, linuxTransportOverride);
         using var geoIpHost = new GeoIpResolverHost();
         var plusEnabled = loaded.Config.Plus?.Enabled == true;
         if (!string.IsNullOrWhiteSpace(loaded.Config.Server?.GeoIpDatabasePath) && !plusEnabled)
@@ -245,7 +252,7 @@ internal static class RunCommand
                 continue;
             }
 
-            if (previousProcess is not null && ResolveListenerKind(listener) is "quic" or "masque")
+            if (previousProcess is not null && ResolveListenerKind(listener) is "quic" or "transparent-quic" or "explicit-quic" or "masque")
             {
                 var deferred = listener;
                 deferredBinds.Add(() =>
@@ -355,7 +362,9 @@ internal static class RunCommand
                     setPlugins: next => pluginHost = next,
                     scriptPipeline: scriptPipeline,
                     stoppingToken: ct,
-                    runningListeners: runningListeners).ConfigureAwait(false);
+                    runningListeners: runningListeners,
+                    managedStackOverride: managedStackOverride,
+                    linuxTransportOverride: linuxTransportOverride).ConfigureAwait(false);
                 configHash = AdminHost.ComputeConfigHash(configPath);
                 AsyncConsole.WriteLine("Config reloaded.");
                 await AsyncConsole.FlushAsync().ConfigureAwait(false);
@@ -460,8 +469,8 @@ internal static class RunCommand
                 readiness,
                 metricsExposition,
                 () => AdminHost.BuildVersionInfo(configHash, plusActive));
-            // Subscribe before accept. A request that lands in the gap after Start() is served on the
-            // fast path, which never raises AfterResponse, so the access file stays empty.
+            // Attach the sink before accept. Flat relays and session completion both write it, and
+            // neither path subscribes AfterResponse (that would disable the flat relay).
             accessLog = TryStartAccessLog(proxy, loaded.Config.Server);
             try
             {
@@ -471,6 +480,22 @@ internal static class RunCommand
             {
                 AsyncConsole.WriteError(ListenFailureHint.Format(ex, loaded.Config, configPath));
                 return 1;
+            }
+
+            // Opt-in OS registration runs after Start() so the listener's port is final. The backend keeps
+            // its own snapshot, so the original configuration returns on Stop()/process exit even if this
+            // process is killed with a signal it handles.
+            var systemProxyResult = ServerConfigApplier.TryRegisterSystemProxy(proxy,
+                loaded.Config.Server?.SystemProxy);
+            if (systemProxyResult is { } registration)
+            {
+                if (!registration.Succeeded)
+                {
+                    AsyncConsole.WriteError($"System proxy registration failed: {registration.Message}");
+                    return 1;
+                }
+
+                AsyncConsole.WriteLine(registration.Message);
             }
 
             WarnInspectionRootExpiry(proxy);
@@ -695,22 +720,10 @@ internal static class RunCommand
             return null;
         }
 
-        proxy.EnableHttpInterception = true;
-        proxy.EnableRequestTimingCapture = true;
+        // Flat relays time the exchange with a timestamp. Full request-timing capture stays off
+        // unless LeastTime load balancing asks for it.
         var writer = new JsonAccessLogWriter(cfg.Path, sample);
-        proxy.AfterResponse += (_, e) =>
-        {
-            try
-            {
-                writer.TryWrite(e);
-            }
-            catch
-            {
-                // Access log is best-effort.
-            }
-
-            return Task.CompletedTask;
-        };
+        proxy.LiteAccessLogSink = writer.Sink;
         AsyncConsole.WriteLine($"Access log: {cfg.Path} (sample={sample:0.###})");
         return writer;
     }
@@ -740,6 +753,8 @@ internal static class RunCommand
         CliConfigEditor? configEditor = null,
         SemaphoreSlim? configEditGate = null,
         Dictionary<ListenerKey, (ListenerConfig Config, ProxyEndPoint Endpoint)>? runningListeners = null,
+        bool? managedStackOverride = null,
+        LinuxTransportMode? linuxTransportOverride = null,
         CancellationToken stoppingToken = default)
     {
         if (configEditGate is not null)
@@ -783,6 +798,9 @@ internal static class RunCommand
 
         ZstdCodecRegistration.RegisterIfConfigured(loaded.Config.Server?.ResponseCompression);
         ServerConfigApplier.Apply(proxy, loaded.Config.Server);
+        ServerConfigApplier.ApplyOriginHttpVersionDefault(proxy, loaded.Config);
+        ApplyManagedStackOverride(proxy, managedStackOverride);
+        ApplyLinuxTransportOverride(proxy, linuxTransportOverride);
         if (loaded.Config.Plus?.Enabled == true)
         {
             geoIpHost?.Apply(loaded.Config.Server?.GeoIpDatabasePath, startup: false, warn: AsyncConsole.WriteError);
@@ -1125,6 +1143,22 @@ internal static class RunCommand
               --service      Run as an OS service worker (used by `titanium service install`).
               --name         Windows SCM service name when --service is set (default: titanium).
               --watch        Debounced reload when the config file changes (off by default).
+              --managed-stack [true|false]
+                             Use Titanium's TLS and QUIC stacks. Also reads TITANIUM_MANAGED_STACK
+                             (1, true, 0, or false). The flag wins, then the variable, then the config file,
+                             then the library default, which is on. 0 or false selects the platform stacks.
+                             Fingerprint shaping and terminating QUIC from raw datagrams need these stacks.
+                             The platform APIs do not expose the ClientHello layout or those datagrams.
+                             While FIPS mode is on, Start falls back to the platform stacks unless
+                             TITANIUM_MANAGED_STACK_FIPS_OVERRIDE=1. A config file that explicitly turns
+                             the stacks on under FIPS without that override is rejected at validation.
+                             With the override the handshake uses the FIPS-approved algorithm set.
+                             They are not a FIPS-validated module.
+              --linux-transport <Auto|Epoll|IoUring|NetworkStream>
+                             Linux socket transport. Applied after the config file.
+                             Auto uses io_uring when TITANIUM_IO_URING=1, the socket stream when
+                             TITANIUM_LINUX_EPOLL=0, and epoll otherwise.
+                             Other operating systems keep the socket stream.
 
             Starts the proxy and blocks until Ctrl+C, SIGTERM, or the service manager stops it.
             With server.admin enabled, /readyz answers 503 as soon as a stop is requested, then the
@@ -1507,8 +1541,9 @@ internal static class RunCommand
             proxy.EnableHttp2 = false;
         }
 
-        // HTTP/3: server.enableHttp3 false wins; otherwise enable when OS supports QUIC unless a
-        // listener sets enableHttp3: false. server.enableHttp3 true already applied TryEnable in applier.
+        // HTTP/3: server.enableHttp3 false wins; otherwise enable when the managed QUIC stack or
+        // MsQuic is available, unless a listener sets enableHttp3: false. server.enableHttp3 true
+        // already applied TryEnable in applier.
         if (config.Server?.EnableHttp3 == false)
         {
             proxy.SetHttp3Enabled(false);
@@ -1720,12 +1755,14 @@ internal static class RunCommand
         ProxyEndPoint endPoint = kind switch
         {
             "socks" => CreateSocksEndPoint(ip, listener),
-            "quic" => CreateQuicEndPoint(ip, listener),
-            "transparent" => CreateTransparentEndPoint(ip, listener),
+            "quic" or "transparent-quic" => CreateQuicEndPoint(ip, listener),
+            "explicit-quic" => CreateExplicitQuicEndPoint(ip, listener),
+            "transparent" => CreateTransparentEndPoint(ip, listener, proxy),
             "masque" => CreateMasqueEndPoint(ip, listener),
             "webtransport" => CreateWebTransportEndPoint(ip, listener),
-            _ when !string.IsNullOrEmpty(listener.ForwardHost) => CreateTransparentEndPoint(ip, listener),
-            _ => new ExplicitProxyEndPoint(ip, listener.Port, listener.DecryptSsl),
+            "explicit" => CreateExplicitEndPoint(ip, listener),
+            _ when !string.IsNullOrEmpty(listener.ForwardHost) => CreateTransparentEndPoint(ip, listener, proxy),
+            _ => CreateExplicitEndPoint(ip, listener),
         };
 
         endPoint.ReusePort = reusePort;
@@ -1743,9 +1780,11 @@ internal static class RunCommand
 
         if (endPoint is TransparentProxyEndPoint { ForwardHost: not null } transparent)
         {
-            var mode = listener.DecryptSsl ? "TLS-terminate" : "transparent";
+            var mode = !listener.DecryptSsl
+                ? "transparent"
+                : transparent.ForwardCleartext ? "TLS-terminate" : "TLS-reencrypt";
             AsyncConsole.WriteLine(
-                $"Listener {host}:{listener.Port} {mode} ForwardHost={transparent.ForwardHost}:{transparent.ForwardPort ?? 80}");
+                $"Listener {host}:{listener.Port} {mode} ForwardHost={transparent.ForwardHost}:{transparent.ForwardPort ?? (transparent.ForwardCleartext ? 80 : 443)}");
         }
         else
         {
@@ -1815,7 +1854,105 @@ internal static class RunCommand
             ep.ForwardPort = listener.ForwardPort ?? 80;
         }
 
+        ApplySocksAuth(ep, listener);
+        ApplySocksProtocol(ep, listener);
         return ep;
+    }
+
+    /// <summary>
+    ///     Wires <c>listeners[].auth</c> into the SOCKS greeting. The RFC 1929 validator and the RFC 1961
+    ///     GSS-API opt-in are separate: a client may use either method the listener offers, and the presence
+    ///     of a validator is what stops the unauthenticated method from being offered at all.
+    /// </summary>
+    private static void ApplySocksAuth(SocksProxyEndPoint ep, ListenerConfig listener)
+    {
+        var auth = listener.Auth;
+        if (auth is null)
+        {
+            return;
+        }
+
+        var entries = new List<string>();
+        if (auth.Users is { Count: > 0 }) entries.AddRange(auth.Users);
+        if (!string.IsNullOrWhiteSpace(auth.UsersFile))
+        {
+            if (!File.Exists(auth.UsersFile))
+            {
+                throw new InvalidOperationException(
+                    $"Listener port {listener.Port}: auth.usersFile '{auth.UsersFile}' was not found.");
+            }
+
+            entries.AddRange(File.ReadAllLines(auth.UsersFile));
+        }
+
+        var table = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var entry in entries)
+        {
+            var trimmed = entry.Trim();
+            if (trimmed.Length == 0 || trimmed.StartsWith('#')) continue;
+
+            var separator = trimmed.IndexOf(':', StringComparison.Ordinal);
+            if (separator <= 0)
+            {
+                throw new InvalidOperationException(
+                    $"Listener port {listener.Port}: each auth.users entry must be 'username:password'.");
+            }
+
+            table[trimmed[..separator]] = trimmed[(separator + 1)..];
+        }
+
+        ep.EnableGssapiAuthentication = auth.Gssapi || (auth.GssapiPackage is not null);
+        if (!string.IsNullOrWhiteSpace(auth.GssapiPackage))
+        {
+            ep.GssapiPackage = auth.GssapiPackage;
+        }
+
+        if (table.Count == 0)
+        {
+            return;
+        }
+
+        ep.AuthenticateUserFunc = args =>
+            Task.FromResult(table.TryGetValue(args.UserName, out var expected) &&
+                             FixedTimeEquals(expected, args.Password));
+    }
+
+    /// <summary>Applies the <c>socks</c> protocol block, keeping the library defaults for null fields.</summary>
+    private static void ApplySocksProtocol(SocksProxyEndPoint ep, ListenerConfig listener)
+    {
+        var socks = listener.Socks;
+        if (socks is null)
+        {
+            return;
+        }
+
+        if (socks.HandshakeTimeoutSeconds is int handshake)
+        {
+            ep.HandshakeTimeout = TimeSpan.FromSeconds(handshake);
+        }
+
+        if (socks.BindTimeoutSeconds is int bind)
+        {
+            ep.BindTimeout = TimeSpan.FromSeconds(bind);
+        }
+
+        if (socks.BindRequiresExpectedAddress is bool requiresAddress)
+        {
+            ep.BindRequiresExpectedAddress = requiresAddress;
+        }
+
+        if (socks.VerifyConnectBeforeReply is bool verify)
+        {
+            ep.VerifyConnectBeforeReply = verify;
+        }
+    }
+
+    /// <summary>Constant-time comparison so a rejected SOCKS credential reveals nothing about its length.</summary>
+    private static bool FixedTimeEquals(string expected, string actual)
+    {
+        var a = System.Text.Encoding.UTF8.GetBytes(expected);
+        var b = System.Text.Encoding.UTF8.GetBytes(actual);
+        return System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(a, b);
     }
 
     private static TransparentQuicProxyEndPoint CreateQuicEndPoint(IPAddress ip, ListenerConfig listener)
@@ -1836,20 +1973,66 @@ internal static class RunCommand
         return ep;
     }
 
-    private static TransparentProxyEndPoint CreateTransparentEndPoint(IPAddress ip, ListenerConfig listener)
+    private static ExplicitProxyEndPoint CreateExplicitEndPoint(IPAddress ip, ListenerConfig listener)
     {
-        // TLS terminate → cleartext origin when ForwardHost is set (ForwardCleartext).
+        // Explicit HTTP/3 stays off unless the file asks. Alt-Svc stays off unless the file sets it.
+        // Startup rejects an enabled advertisement that has neither same-port HTTP/3 nor a UDP port.
+        var ep = new ExplicitProxyEndPoint(ip, listener.Port, listener.DecryptSsl)
+        {
+            EnableHttp3 = listener.EnableHttp3 ?? false,
+            AltSvc = ToAltSvcOptions(listener.AltSvc),
+        };
+        ApplyExplicitIdentity(ep, listener);
+        ApplyExplicitQuicKnobs(ep, listener);
+        return ep;
+    }
+
+    private static ExplicitQuicProxyEndPoint CreateExplicitQuicEndPoint(IPAddress ip, ListenerConfig listener)
+    {
+        var ep = new ExplicitQuicProxyEndPoint(ip, listener.Port, listener.DecryptSsl);
+        ApplyExplicitIdentity(ep, listener);
+        ApplyExplicitQuicKnobs(ep, listener);
+        return ep;
+    }
+
+    private static void ApplyExplicitIdentity(ExplicitProxyEndPoint ep, ListenerConfig listener)
+    {
+        if (!string.IsNullOrWhiteSpace(listener.GenericCertificateName))
+        {
+            ep.GenericCertificateName = listener.GenericCertificateName;
+        }
+    }
+
+    /// <summary>
+    ///     Whether a <c>forwardHost</c> listener sends the origin leg in cleartext.
+    ///     <para>
+    ///         The long-standing shape of a TLS-terminating listener is TLS-terminate → cleartext origin,
+    ///         so that stays the default and no existing file changes meaning. <c>forwardHttps: true</c>
+    ///         selects the re-encrypting shape instead (<c>ForwardCleartext = false</c>): the origin leg
+    ///         then keeps its own TLS and its own ALPN, which is what an HTTPS origin — and therefore a
+    ///         negotiable <c>h2</c> — requires. Without it a TLS listener pointed at an HTTPS origin
+    ///         speaks HTTP/1 to it, and because the client ALPN and the origin leg can then disagree the
+    ///         listener either answers an advertised <c>h2</c> with HTTP/1 bytes or refuses to offer
+    ///         <c>h2</c> at all. A plain listener is cleartext on both legs either way.
+    ///     </para>
+    /// </summary>
+    internal static bool ResolveForwardCleartext(ListenerConfig listener) =>
+        !(listener.ForwardHttps == true && listener.DecryptSsl);
+
+    private static TransparentProxyEndPoint CreateTransparentEndPoint(IPAddress ip, ListenerConfig listener, ProxyServer? proxy = null)
+    {
+        var forwardCleartext = ResolveForwardCleartext(listener);
         var ep = new TransparentProxyEndPoint(ip, listener.Port, listener.DecryptSsl)
         {
-            EnableHttp3 = ResolveListenerHttp3(listener, listener.DecryptSsl),
+            EnableHttp3 = ResolveListenerHttp3(listener, listener.DecryptSsl, proxy),
             AltSvc = ToAltSvcOptions(listener.AltSvc),
         };
 
         if (!string.IsNullOrEmpty(listener.ForwardHost))
         {
             ep.ForwardHost = listener.ForwardHost;
-            ep.ForwardPort = listener.ForwardPort ?? 80;
-            ep.ForwardCleartext = true;
+            ep.ForwardPort = listener.ForwardPort ?? (forwardCleartext ? 80 : 443);
+            ep.ForwardCleartext = forwardCleartext;
         }
 
         if (!string.IsNullOrWhiteSpace(listener.GenericCertificateName))
@@ -2070,6 +2253,7 @@ internal static class RunCommand
             Enabled = config.Enabled ?? true,
             MaxAgeSeconds = config.MaxAgeSeconds,
             Port = config.Port,
+            Host = config.Host,
         };
     }
 
@@ -2097,6 +2281,29 @@ internal static class RunCommand
     }
 
     private static void ApplyQuicKnobs(TransparentQuicProxyEndPoint ep, ListenerConfig listener)
+    {
+        if (listener.MaxInboundBidirectionalStreams is int bidi)
+        {
+            ep.MaxInboundBidirectionalStreams = bidi;
+        }
+
+        if (listener.MaxInboundUnidirectionalStreams is int uni)
+        {
+            ep.MaxInboundUnidirectionalStreams = uni;
+        }
+
+        if (listener.HandshakeTimeoutSeconds is int handshake)
+        {
+            ep.HandshakeTimeout = TimeSpan.FromSeconds(handshake);
+        }
+
+        if (listener.IdleTimeoutSeconds is int idle)
+        {
+            ep.IdleTimeout = TimeSpan.FromSeconds(idle);
+        }
+    }
+
+    private static void ApplyExplicitQuicKnobs(ExplicitProxyEndPoint ep, ListenerConfig listener)
     {
         if (listener.MaxInboundBidirectionalStreams is int bidi)
         {
@@ -2179,8 +2386,21 @@ internal static class RunCommand
     internal static bool ShouldEnableHttp3(TwpConfig config) =>
         !config.Listeners.Any(l => l.EnableHttp3 == false);
 
-    private static bool ResolveListenerHttp3(ListenerConfig listener, bool decryptSsl) =>
-        listener.EnableHttp3 ?? (decryptSsl && System.Net.Quic.QuicListener.IsSupported);
+    private static bool ResolveListenerHttp3(ListenerConfig listener, bool decryptSsl, ProxyServer? proxy = null)
+    {
+        if (listener.EnableHttp3 is bool configured)
+        {
+            return configured;
+        }
+
+        return decryptSsl && Http3InboundAvailable(proxy);
+    }
+
+    /// <summary>
+    ///     Inbound HTTP/3 can use the managed QUIC stack or MsQuic. Either one is enough.
+    /// </summary>
+    private static bool Http3InboundAvailable(ProxyServer? proxy) =>
+        proxy?.UseManagedQuicStack == true || System.Net.Quic.QuicListener.IsSupported;
 
     internal static Dictionary<string, string> BuildPlusOptions(PlusConfig plus) // NOSONAR S3776 -- Plus option flattening mirrors config surface area.
     {
@@ -2284,8 +2504,37 @@ internal static class RunCommand
         }
     }
 
+    private static bool TransformsNeedSession(IReadOnlyList<TransformConfig>? transforms)
+    {
+        if (transforms is not { Count: > 0 })
+            return false;
+
+        for (var i = 0; i < transforms.Count; i++)
+        {
+            if (!IsFlatTransform(transforms[i].Kind))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsFlatTransform(string? kind) => kind switch
+    {
+        TransformKinds.PathRemovePrefix or TransformKinds.PathPrefix or TransformKinds.PathSet
+            or TransformKinds.PathPattern or TransformKinds.PathRegexReplace
+            or TransformKinds.RequestHeaderSet or TransformKinds.RequestHeaderRemove
+            or TransformKinds.RequestHeaderAppend
+            or TransformKinds.ResponseHeaderSet or TransformKinds.ResponseHeaderRemove
+            or TransformKinds.ResponseHeaderAppend
+            or TransformKinds.QueryValueSet or TransformKinds.QueryValueAppend or TransformKinds.QueryRemove
+            or TransformKinds.HttpMethodChange or TransformKinds.RequestHostUseDestination
+            or TransformKinds.RequestHeaderOriginalHost or TransformKinds.ResponseCors => true,
+        _ => false,
+    };
+
     internal static bool ConfigNeedsSessionPath(TwpConfig config) // NOSONAR S3776 -- Session-path triggers are independent feature gates.
     {
+        // Intentionally ignores server.accessLog: that sink stays on the flat path.
         if (config.StaticFiles is not null && !string.IsNullOrEmpty(config.StaticFiles.Root))
         {
             return true;
@@ -2306,12 +2555,7 @@ internal static class RunCommand
             return true;
         }
 
-        if (config.Server?.AccessLog is { Path: not null and not "" })
-        {
-            return true;
-        }
-
-        if (config.Routes.Any(r => r.Transforms is { Count: > 0 } || r.Limits is not null))
+        if (config.Routes.Any(r => r.Limits is not null || TransformsNeedSession(r.Transforms)))
         {
             return true;
         }
@@ -2402,5 +2646,138 @@ internal static class RunCommand
         }
 
         return null;
+    }
+
+    internal static bool? ParseManagedStack(string[] args)
+    {
+        bool? value = null;
+        var i = 0;
+        while (i < args.Length)
+        {
+            if (args[i].Equals("--managed-stack", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 < args.Length && TryParseManagedStackValue(args[i + 1], out var next))
+                {
+                    value = next;
+                    i += 2;
+                }
+                else
+                {
+                    value = true;
+                    i++;
+                }
+
+                continue;
+            }
+
+            if (args[i].StartsWith("--managed-stack=", StringComparison.OrdinalIgnoreCase))
+            {
+                var text = args[i]["--managed-stack=".Length..];
+                if (!TryParseManagedStackValue(text, out var parsed))
+                {
+                    throw new ArgumentException("--managed-stack expects true, false, 1, or 0.");
+                }
+
+                value = parsed;
+            }
+
+            i++;
+        }
+
+        return value;
+    }
+
+    internal static bool? ResolveManagedStack(bool? cliOverride)
+    {
+        if (cliOverride is bool fromCli)
+        {
+            return fromCli;
+        }
+
+        var env = Environment.GetEnvironmentVariable("TITANIUM_MANAGED_STACK");
+        if (string.IsNullOrWhiteSpace(env))
+        {
+            return null;
+        }
+
+        if (!TryParseManagedStackValue(env.Trim(), out var fromEnv))
+        {
+            throw new ArgumentException("TITANIUM_MANAGED_STACK expects true, false, 1, or 0.");
+        }
+
+        return fromEnv;
+    }
+
+    internal static void ApplyManagedStackOverride(ProxyServer proxy, bool? cliOverride)
+    {
+        if (ResolveManagedStack(cliOverride) is bool enabled)
+        {
+            proxy.UseManagedTlsStack = enabled;
+            proxy.UseManagedQuicStack = enabled;
+        }
+    }
+
+    internal static LinuxTransportMode? ParseLinuxTransport(string[] args)
+    {
+        LinuxTransportMode? value = null;
+        var i = 0;
+        while (i < args.Length)
+        {
+            if (args[i].Equals("--linux-transport", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Length || !TryParseLinuxTransportValue(args[i + 1], out var next))
+                {
+                    throw new ArgumentException("--linux-transport expects Auto, Epoll, IoUring, or NetworkStream.");
+                }
+
+                value = next;
+                i += 2;
+                continue;
+            }
+
+            if (args[i].StartsWith("--linux-transport=", StringComparison.OrdinalIgnoreCase))
+            {
+                var text = args[i]["--linux-transport=".Length..];
+                if (!TryParseLinuxTransportValue(text, out var parsed))
+                {
+                    throw new ArgumentException("--linux-transport expects Auto, Epoll, IoUring, or NetworkStream.");
+                }
+
+                value = parsed;
+            }
+
+            i++;
+        }
+
+        return value;
+    }
+
+    internal static void ApplyLinuxTransportOverride(ProxyServer proxy, LinuxTransportMode? cliOverride)
+    {
+        if (cliOverride is LinuxTransportMode mode)
+        {
+            proxy.LinuxTransport = mode;
+        }
+    }
+
+    private static bool TryParseLinuxTransportValue(string text, out LinuxTransportMode value) =>
+        Enum.TryParse(text.Trim(), ignoreCase: true, out value) && Enum.IsDefined(value);
+
+    private static bool TryParseManagedStackValue(string text, out bool value)
+    {
+        if (text.Equals("1", StringComparison.OrdinalIgnoreCase) || text.Equals("true", StringComparison.OrdinalIgnoreCase))
+        {
+            value = true;
+            return true;
+        }
+
+        if (text.Equals("0", StringComparison.OrdinalIgnoreCase) || text.Equals("false", StringComparison.OrdinalIgnoreCase))
+        {
+            value = false;
+            return true;
+        }
+
+        value = false;
+        return false;
     }
 }

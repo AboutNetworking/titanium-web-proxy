@@ -6,14 +6,47 @@ param(
     [string] $ResultsRoot = 'tools/RpsLoadProbe/results/gha-dl',
     [string] $HeadSha = 'df172718',
     [string] $PrimaryRunId = '33041445371',
-    [string] $OutFile = ''
+    [string] $OutFile = '',
+    # Optional spotcheck JSON: { "<os>": { "<arm>": <platform/managed ratio> } }.
+    # Absent leaves every table on the managed columns only.
+    [string] $PlatformSpotcheckJson = ''
 )
 
 $ErrorActionPreference = 'Stop'
+$script:PlatformRatios = $null
+if ($PlatformSpotcheckJson) {
+    $script:PlatformRatios = Get-Content -Raw -Path $PlatformSpotcheckJson | ConvertFrom-Json
+}
+
+function Test-PlatformColumn { return $null -ne $script:PlatformRatios }
+
+function Format-PlatformCell([string]$OsFolder, [string]$Arm) {
+    if ([string]::IsNullOrEmpty($Arm) -or $null -eq $script:PlatformRatios) { return '—' }
+    $osNames = switch ($OsFolder) {
+        'windows-latest' { @('windows-latest', 'windows') }
+        'ubuntu-26.04' { @('ubuntu-26.04', 'linux') }
+        'macos-15' { @('macos-15', 'macos') }
+        default { @($OsFolder) }
+    }
+    $node = $null
+    foreach ($name in $osNames) {
+        $prop = $script:PlatformRatios.PSObject.Properties[$name]
+        if ($null -ne $prop) { $node = $prop.Value; break }
+    }
+    if ($null -eq $node) { return '—' }
+    $armProp = $node.PSObject.Properties[$Arm]
+    if ($null -eq $armProp -or $null -eq $armProp.Value) { return '—' }
+    $value = $armProp.Value
+    if ($value -is [System.Management.Automation.PSCustomObject]) {
+        $ratioProp = $value.PSObject.Properties['ratio']
+        if ($null -eq $ratioProp) { return '—' }
+        $value = $ratioProp.Value
+    }
+    return ('{0:0.00}' -f [double]$value)
+}
 if ($RunIds.Count -eq 1 -and $RunIds[0] -match ',') {
     $RunIds = $RunIds[0].Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }
 }
-$Steps = 4
 $mul = [string][char]0x00D7          # ×
 $goldMedal = [char]::ConvertFromUtf32(0x1F947)  # 🥇
 
@@ -43,13 +76,34 @@ function Get-MetricCpus($metrics, [int]$Fallback) {
     return $n
 }
 
+function Get-RepeatChunks($rows) {
+    # Split one arm's rows into repeats without assuming the ladder length. The probe writes
+    # each repeat's concurrency steps in ascending order, so a step that is not higher than the
+    # previous one starts a new repeat. A fixed 4-step chunk mis-grouped the tiered suite
+    # (core runs 2 steps: 16,64; exotic runs 1 step: 64) and zeroed the sustain column.
+    $chunks = @()
+    $current = [System.Collections.Generic.List[object]]::new()
+    $previous = $null
+    foreach ($row in $rows) {
+        $step = 0
+        if (-not [int]::TryParse(([string]$row.concurrency), [ref]$step)) { $step = 0 }
+        if ($null -ne $previous -and $step -le $previous -and $current.Count -gt 0) {
+            $chunks += , $current.ToArray()
+            $current.Clear()
+        }
+        $current.Add($row)
+        $previous = $step
+    }
+    if ($current.Count -gt 0) { $chunks += , $current.ToArray() }
+    return $chunks
+}
+
 function Get-ArmMetrics([string]$CsvPath, [string]$Arm) {
     $rows = @(Import-Csv $CsvPath | Where-Object { $_.arm -eq $Arm })
     if ($rows.Count -eq 0) { return $null }
     $sustains = @(); $peaks = @(); $rss = @(); $cpu = @(); $bytes = @(); $cpuCount = @()
     $sawC64 = $false
-    for ($i = 0; $i + $Steps -le $rows.Count; $i += $Steps) {
-        $chunk = $rows[$i..($i + $Steps - 1)]
+    foreach ($chunk in (Get-RepeatChunks $rows)) {
         $c64Ok = $chunk | Where-Object { $_.concurrency -eq '64' -and $_.meets_slo -eq '1' } | Select-Object -Last 1
         if ($c64Ok) {
             $sustains += [double]$c64Ok.rps
@@ -282,12 +336,14 @@ function Format-TerminatePeerCell(
 
 function Emit-ReverseTable([string]$OsFolder) {
     $omitNative = ($OsFolder -eq 'windows-latest')
+    $platform = if (Test-PlatformColumn) { ' Platform/Managed |' } else { '' }
+    $platformRule = if (Test-PlatformColumn) { '---:|' } else { '' }
     if ($omitNative) {
-        Write-Output '| Client | Origin | TWP | nginx | YARP |'
-        Write-Output '|---|---|---:|---:|---:|'
+        Write-Output ("| Client | Origin | TWP | nginx | YARP |{0}" -f $platform)
+        Write-Output ("|---|---|---:|---:|---:|{0}" -f $platformRule)
     } else {
-        Write-Output '| Client | Origin | TWP | nginx | HAProxy | Envoy | YARP |'
-        Write-Output '|---|---|---:|---:|---:|---:|---:|'
+        Write-Output ("| Client | Origin | TWP | nginx | HAProxy | Envoy | YARP |{0}" -f $platform)
+        Write-Output ("|---|---|---:|---:|---:|---:|---:|{0}" -f $platformRule)
     }
     foreach ($w in $wires) {
         $twp = Get-MedianMetrics $OsFolder $w.Rev
@@ -316,18 +372,21 @@ function Emit-ReverseTable([string]$OsFolder) {
                 Select-Object -First 1
         ).K
         $cpus = Get-LogicalCpus $OsFolder
+        $ratio = if (Test-PlatformColumn) { ' ' + (Format-PlatformCell $OsFolder $w.Rev) + ' |' } else { '' }
         if ($omitNative) {
-            Write-Output ("| {0} | {1} | {2} | {3} | {4} |" -f $w.C, $w.O,
+            Write-Output ("| {0} | {1} | {2} | {3} | {4} |{5}" -f $w.C, $w.O,
                 (Format-RpsCell $twp -Medal:($best -eq 'twp') -Cpus:$cpus),
                 (Format-TerminatePeerCell $OsFolder $w 'Nginx' $nginx -Medal:($best -eq 'nginx')),
-                (Format-RpsCell $yarp -Medal:($best -eq 'yarp') -Cpus:$cpus))
+                (Format-RpsCell $yarp -Medal:($best -eq 'yarp') -Cpus:$cpus),
+                $ratio)
         } else {
-            Write-Output ("| {0} | {1} | {2} | {3} | {4} | {5} | {6} |" -f $w.C, $w.O,
+            Write-Output ("| {0} | {1} | {2} | {3} | {4} | {5} | {6} |{7}" -f $w.C, $w.O,
                 (Format-RpsCell $twp -Medal:($best -eq 'twp') -Cpus:$cpus),
                 (Format-TerminatePeerCell $OsFolder $w 'Nginx' $nginx -Medal:($best -eq 'nginx')),
                 (Format-TerminatePeerCell $OsFolder $w 'Haproxy' $haproxy -Medal:($best -eq 'haproxy')),
                 (Format-TerminatePeerCell $OsFolder $w 'Envoy' $envoy -Medal:($best -eq 'envoy')),
-                (Format-RpsCell $yarp -Medal:($best -eq 'yarp') -Cpus:$cpus))
+                (Format-RpsCell $yarp -Medal:($best -eq 'yarp') -Cpus:$cpus),
+                $ratio)
         }
     }
 }
@@ -359,17 +418,25 @@ function Get-OsArmNames([string]$OsFolder) {
 }
 
 function Emit-MitmTable([string]$OsFolder) {
-    Write-Output '| Client | Origin | Lite sustain | Full sustain | Lite÷Reverse | Full÷Reverse |'
-    Write-Output '|---|---|---:|---:|---:|---:|'
+    $platform = if (Test-PlatformColumn) { ' Platform/Managed |' } else { '' }
+    $platformRule = if (Test-PlatformColumn) { '---:|' } else { '' }
+    Write-Output ("| Client | Origin | Lite sustain | Full sustain | Lite÷Reverse | Full÷Reverse |{0}" -f $platform)
+    Write-Output ("|---|---|---:|---:|---:|---:|{0}" -f $platformRule)
     foreach ($w in $wires) {
         $rev = Get-MedianMetrics $OsFolder $w.Rev
         $lite = Get-MedianMetrics $OsFolder $w.Lite
         $full = Get-MedianMetrics $OsFolder $w.Full
         if (-not $rev) { continue }
-        $lr = if ($lite) { [math]::Round($lite.Sustain / $rev.Sustain, 2) } else { 0 }
-        $fr = if ($full) { [math]::Round($full.Sustain / $rev.Sustain, 2) } else { 0 }
-        Write-Output ("| {0} | {1} | {2} | {3} | **{4}{5}** | **{6}{5}** |" -f $w.C, $w.O,
-            (Format-RpsCell $lite), (Format-RpsCell $full), $lr, $mul, $fr)
+        # A wedged bare-reverse arm has a zero sustain. Dividing by it would print "Infinity"
+        # as if interception were free, so say the ratio is unavailable instead.
+        $reverseLive = $rev.Sustain -gt 0
+        $lr = if ($lite -and $reverseLive) { [math]::Round($lite.Sustain / $rev.Sustain, 2) } else { 0 }
+        $fr = if ($full -and $reverseLive) { [math]::Round($full.Sustain / $rev.Sustain, 2) } else { 0 }
+        $lrText = if ($reverseLive) { "**$lr$mul**" } else { '—' }
+        $frText = if ($reverseLive) { "**$fr$mul**" } else { '—' }
+        $ratio = if (Test-PlatformColumn) { ' ' + (Format-PlatformCell $OsFolder $w.Lite) + ' |' } else { '' }
+        Write-Output ("| {0} | {1} | {2} | {3} | {4} | {5} |{6}" -f $w.C, $w.O,
+            (Format-RpsCell $lite), (Format-RpsCell $full), $lrText, $frText, $ratio)
     }
 }
 

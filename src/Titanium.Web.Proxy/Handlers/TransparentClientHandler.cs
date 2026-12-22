@@ -1,11 +1,13 @@
 using System;
 using System.IO;
+using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
+using Titanium.Tls;
 using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Exceptions;
 using Titanium.Web.Proxy.Extensions;
@@ -14,6 +16,7 @@ using Titanium.Web.Proxy.Http2;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
 using Titanium.Web.Proxy.Network.Tcp;
+using Titanium.Web.Proxy.Network.Transparent;
 using Titanium.Web.Proxy.StreamExtended;
 using SslExtensions = Titanium.Web.Proxy.Extensions.SslExtensions;
 
@@ -68,15 +71,18 @@ public partial class ProxyServer
                 UpstreamHttpProtocol? hookUpstreamProtocol = null;
                 var decryptSsl = true;
 
+                var originalDestination = await TryResolveOriginalDestinationAsync(endPoint, clientConnection,
+                    httpsHostName, cancellationToken).ConfigureAwait(false);
+
                 if (endPoint.HasBeforeSslAuthenticateHandlers)
                 {
                     var args = new BeforeSslAuthenticateEventArgs(this, clientConnection, cancellationTokenSource,
                         httpsHostName);
 
-                    var forwardHost = endPoint.ForwardHost;
+                    var forwardHost = originalDestination?.HostName ?? endPoint.ForwardHost;
                     if (forwardHost != null && forwardHost.Length != 0)
                         args.ForwardHttpsHostName = forwardHost;
-                    if (endPoint.ForwardPort is int forwardPort)
+                    if ((originalDestination?.Port ?? endPoint.ForwardPort) is int forwardPort)
                         args.ForwardHttpsPort = forwardPort;
 
                     await endPoint.InvokeBeforeSslAuthenticate(this, args, logger);
@@ -104,6 +110,80 @@ public partial class ProxyServer
                     X509Certificate2? certificate = endPoint.GenericCertificate;
                     try
                     {
+                        if (UseManagedTlsStack)
+                        {
+                            var managed = CreateManagedTlsStream(networkStream, leaveInnerStreamOpen: false);
+                            try
+                            {
+                                var managedBindings = endPoint.SniCertificates;
+                                var managedCertMode = endPoint.ClientCertificateMode;
+                                var managedRequestsClientCert = Certificates.ClientCertificateHandshake.RequestsCertificate(managedCertMode);
+                                var managedHasSniBindings = managedBindings is { Count: > 0 };
+                                var managedTrustedRoots = endPoint.ClientCertificateTrustedRoots;
+
+                                SslServerAuthenticationOptions BuildManagedOptions(X509Certificate2 serverCertificate)
+                                {
+                                    var built = new SslServerAuthenticationOptions
+                                    {
+                                        CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                                        ApplicationProtocols = SslExtensions.Http11ProtocolAsList,
+                                        AllowRenegotiation = false
+                                    };
+                                    ApplyListenerTlsPolicy(built);
+                                    CertificateManager.ConfigureServerCertificate(built, serverCertificate);
+                                    Certificates.ClientCertificateHandshake.Apply(built, managedCertMode, managedTrustedRoots);
+                                    return built;
+                                }
+
+                                if (managedHasSniBindings)
+                                {
+                                    var bindings = managedBindings!;
+                                    var fallback = certificate ?? bindings[0].Certificate;
+                                    await AwaitPendingClientHelloAsync(clientConnection);
+                                    await managed.AuthenticateAsServerAsync(
+                                        (_, hello, _, _) => new ValueTask<SslServerAuthenticationOptions>(
+                                            BuildManagedOptions(Certificates.SniCertificateSelector.Select(hello.ServerName, bindings)
+                                                         ?? fallback)),
+                                        null, cancellationToken);
+                                }
+                                else
+                                {
+                                    var options = managedRequestsClientCert ? null : endPoint.CachedServerAuthOptions;
+                                    if (options == null)
+                                    {
+                                        options = BuildManagedOptions(certificate!);
+                                        if (!managedRequestsClientCert)
+                                        {
+                                            endPoint.CachedServerAuthOptions = options;
+                                        }
+                                    }
+
+                                    await AwaitPendingClientHelloAsync(clientConnection);
+                                    await managed.AuthenticateAsServerAsync(options, cancellationToken);
+                                }
+
+                                Certificates.ClientCertificateHandshake.Capture(clientConnection, managed.RemoteCertificate, managedCertMode);
+                                RecordClientHandshakeSuccess(httpsHostName);
+                                clientConnection.NegotiatedApplicationProtocol = managed.NegotiatedApplicationProtocol;
+                                clientConnection.SslProtocol = managed.SslProtocol;
+                                if (TryHandOffManagedTlsToInline(endPoint, clientConnection, managed, out var inlineFallback))
+                                {
+                                    await managed.DisposeAsync();
+                                    return;
+                                }
+
+                                clientStream = new HttpClientStream(this, clientConnection,
+                                    inlineFallback ?? (Stream)managed, BufferPool, cancellationToken);
+                                isHttps = !endPoint.ForwardCleartext;
+                            }
+                            catch
+                            {
+                                await managed.DisposeAsync();
+                                throw;
+                            }
+                        }
+                        else
+                        {
                         // Construct SslStream before WaitForData completes so construction overlaps
                         // ClientHello arrival (Kestrel: Start WaitForData, then middleware builds SslStream).
                         sslStream = new SslStream(networkStream, leaveInnerStreamOpen: false);
@@ -168,6 +248,7 @@ public partial class ProxyServer
                             cancellationToken);
                         sslStream = null;
                         isHttps = !endPoint.ForwardCleartext;
+                        }
                     }
                     catch (Exception e)
                     {
@@ -205,10 +286,17 @@ public partial class ProxyServer
                 var args = new BeforeSslAuthenticateEventArgs(this, clientConnection, cancellationTokenSource,
                     httpsHostName);
 
-                var forwardHost = endPoint.ForwardHost;
+                // A NAT-redirect listener has no fixed forward target; the original destination decides
+                // where this connection actually goes. A resolver failure falls back to the configured
+                // ForwardHost, and then to the TLS server name, so a missing resolver privilege degrades
+                // to the previous behavior instead of breaking interception.
+                var originalDestination = await TryResolveOriginalDestinationAsync(endPoint, clientConnection,
+                    httpsHostName, cancellationToken).ConfigureAwait(false);
+
+                var forwardHost = originalDestination?.HostName ?? endPoint.ForwardHost;
                 if (forwardHost != null && forwardHost.Length != 0)
                     args.ForwardHttpsHostName = forwardHost;
-                if (endPoint.ForwardPort is int forwardPort)
+                if ((originalDestination?.Port ?? endPoint.ForwardPort) is int forwardPort)
                     args.ForwardHttpsPort = forwardPort;
 
                 await endPoint.InvokeBeforeSslAuthenticate(this, args, logger);
@@ -306,7 +394,7 @@ public partial class ProxyServer
 
                             if (EnableDecryptFailureBypass && negotiation.LearnableOriginTlsFailure)
                             {
-                                TryRecordDecryptFailure(httpsHostName, error: null, forceBypass: true);
+                                TryRecordLearnedProbeFailure(httpsHostName, negotiation);
                                 var doomedPrefetch = prefetchConnectionTask;
                                 prefetchConnectionTask = null;
                                 if (doomedPrefetch != null)
@@ -334,6 +422,59 @@ public partial class ProxyServer
                     {
                     try
                     {
+                        if (UseManagedTlsStack)
+                        {
+                            var managed = CreateManagedTlsStream(clientStream, leaveInnerStreamOpen: false);
+                            try
+                            {
+                                var managedCertMode = endPoint.ClientCertificateMode;
+                                var managedTrustedRoots = endPoint.ClientCertificateTrustedRoots;
+                                var offerHttp2 = http2Supported;
+
+                                SslServerAuthenticationOptions BuildManagedOptions(X509Certificate2 serverCertificate)
+                                {
+                                    var built = new SslServerAuthenticationOptions
+                                    {
+                                        CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+                                    };
+                                    ApplyListenerTlsPolicy(built);
+                                    CertificateManager.ConfigureServerCertificate(built, serverCertificate);
+                                    Certificates.ClientCertificateHandshake.Apply(built, managedCertMode, managedTrustedRoots);
+                                    built.ApplicationProtocols = offerHttp2
+                                        ? SslExtensions.Http2AndHttp11ProtocolAsList
+                                        : SslExtensions.Http11ProtocolAsList;
+                                    return built;
+                                }
+
+                                if (endPoint.SniCertificates is { Count: > 0 } handshakeBindings)
+                                {
+                                    var fallbackCert = certificate;
+                                    await managed.AuthenticateAsServerAsync(
+                                        (_, hello, _, _) => new ValueTask<SslServerAuthenticationOptions>(
+                                            BuildManagedOptions(Certificates.SniCertificateSelector.Select(hello.ServerName,
+                                                handshakeBindings) ?? fallbackCert)),
+                                        null, cancellationToken);
+                                }
+                                else
+                                {
+                                    await managed.AuthenticateAsServerAsync(BuildManagedOptions(certificate), cancellationToken);
+                                }
+
+                                Certificates.ClientCertificateHandshake.Capture(clientStream.Connection, managed.RemoteCertificate, managedCertMode);
+                                RecordClientHandshakeSuccess(httpsHostName);
+                                clientStream.Connection.NegotiatedApplicationProtocol = managed.NegotiatedApplicationProtocol;
+                                clientStream = new HttpClientStream(this, clientStream.Connection, managed, BufferPool,
+                                    cancellationToken);
+                                isHttps = !endPoint.ForwardCleartext;
+                            }
+                            catch
+                            {
+                                await managed.DisposeAsync();
+                                throw;
+                            }
+                        }
+                        else
+                        {
                         sslStream = new SslStream(clientStream, false);
 
                         var peekClientCertMode = endPoint.ClientCertificateMode;
@@ -379,6 +520,7 @@ public partial class ProxyServer
                             cancellationToken);
                         sslStream = null;
                         isHttps = !endPoint.ForwardCleartext;
+                        }
                     }
                     catch (Exception e)
                     {
@@ -708,10 +850,13 @@ public partial class ProxyServer
             // as h2c (h2c already invoked it above and returned). Without this, UpstreamHttpProtocol /
             // AllowHttpProtocolTranslation on DecryptSsl=false endpoints is ignored — the public event
             // docs promise it for cleartext sessions, not only prior-knowledge h2c.
-            if (!isHttps && !endPoint.DecryptSsl && !string.IsNullOrEmpty(endPoint.ForwardHost))
+            if (!isHttps && !endPoint.DecryptSsl && HasForwardTarget(endPoint))
             {
-                var seededHost = endPoint.ForwardHost;
-                var seededPort = endPoint.ForwardPort ?? port;
+                var originalDestination = await TryResolveOriginalDestinationAsync(endPoint, clientConnection,
+                    null, cancellationToken).ConfigureAwait(false);
+                var seededHost = originalDestination?.HostName ?? endPoint.ForwardHost
+                    ?? endPoint.GenericCertificateName;
+                var seededPort = originalDestination?.Port ?? endPoint.ForwardPort ?? port;
                 var httpArgs = new BeforeHttpAuthenticateEventArgs(this, clientConnection, cancellationTokenSource,
                     seededHost, seededPort);
                 await endPoint.InvokeBeforeHttpAuthenticate(this, httpArgs, logger);
@@ -757,6 +902,8 @@ public partial class ProxyServer
             // Cleartext-listen reverse (DecryptSsl=false): origin TLS follows ForwardCleartext,
             // matching inbound-h2c (originIsHttps: !ForwardCleartext). DecryptSsl=true endpoints that
             // still receive plain HTTP keep isHttps=false (existing reverse-proxy test fixture shape).
+            // Keyed on ForwardHost only: a resolver-only endpoint forwards to a cleartext origin, so it
+            // must not be promoted to an origin-TLS connection just because a resolver is configured.
             if (!isHttps && !endPoint.DecryptSsl && !string.IsNullOrEmpty(endPoint.ForwardHost))
                 isHttps = !endPoint.ForwardCleartext;
 
@@ -971,5 +1118,86 @@ public partial class ProxyServer
             return forwardPort;
 
         return endPoint.ForwardCleartext ? 80 : 443;
+    }
+
+    /// <summary>
+    ///     True when something other than the TLS server name decides this connection's TCP target: a
+    ///     fixed forward host, or an original-destination resolver.
+    /// </summary>
+    private static bool HasForwardTarget(TransparentBaseProxyEndPoint endPoint) =>
+        !string.IsNullOrEmpty(endPoint.ForwardHost) ||
+        endPoint.OriginalDestinationResolver is not null;
+
+    /// <summary>
+    ///     Consults the endpoint's <see cref="TransparentBaseProxyEndPoint.OriginalDestinationResolver" />,
+    ///     if any, and reports <see langword="null" /> when it is absent, declines, or faults.
+    ///     <para>
+    ///         A resolver fault is expected (an unprivileged process cannot read <c>/dev/pf</c> or set
+    ///         <c>IP_TRANSPARENT</c>), so it degrades to the endpoint's static forward target rather than
+    ///         failing the connection.
+    ///     </para>
+    /// </summary>
+    private async Task<(string HostName, int Port)?> TryResolveOriginalDestinationAsync(
+        TransparentBaseProxyEndPoint endPoint, TcpClientConnection clientConnection, string? sniHostName,
+        CancellationToken cancellationToken)
+    {
+        var resolver = endPoint.OriginalDestinationResolver;
+        if (resolver is null) return null;
+
+        // The kernel-backed resolvers need the accepted socket, not just its endpoints: the NAT state
+        // (Linux) and the pf lookup key (macOS) live on the socket itself. Ask that contract first.
+        if (resolver is ISocketOriginalDestinationResolver socketResolver &&
+            clientConnection.ClientSocket is { } socket)
+        {
+            try
+            {
+                if (socketResolver.ResolveFromSocket(socket) is { } fromSocket &&
+                    !string.IsNullOrEmpty(fromSocket.hostName) && fromSocket.port is >= 1 and <= 65535)
+                {
+                    clientConnection.OriginalDestination = fromSocket;
+                    return fromSocket;
+                }
+            }
+            catch (Exception ex) when (ex is SocketException or UnauthorizedAccessException
+                                           or System.ComponentModel.Win32Exception or InvalidOperationException
+                                           or PlatformNotSupportedException or NotSupportedException)
+            {
+                ProxyDiagnostics.ReportTrace(logger,
+                    $"Socket original-destination resolver on {endPoint.IpAddress}:{endPoint.Port} declined: " +
+                    $"{ex.GetType().Name}: {ex.Message}");
+            }
+        }
+
+        if (clientConnection.LocalEndPoint is not IPEndPoint local ||
+            clientConnection.RemoteEndPoint is not IPEndPoint remote)
+        {
+            return null;
+        }
+
+        try
+        {
+            var resolved = await resolver
+                .ResolveAsync(local, remote, sniHostName, cancellationToken)
+                .ConfigureAwait(false);
+            if (resolved is not { } value) return null;
+            if (string.IsNullOrEmpty(value.hostName) || value.port is < 1 or > 65535) return null;
+
+            // Record it on the connection so every later hop (HTTP/1 keep-alive, H2 bridge, connect-target
+            // resolution) sees the same origin without re-querying a privileged OS API per request.
+            clientConnection.OriginalDestination = value;
+            return value;
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+        catch (Exception ex) when (ex is SocketException or UnauthorizedAccessException
+                                       or System.ComponentModel.Win32Exception or InvalidOperationException
+                                       or PlatformNotSupportedException or NotSupportedException)
+        {
+            ProxyDiagnostics.ReportTrace(logger,
+                $"Original-destination resolver on {endPoint.IpAddress}:{endPoint.Port} declined: {ex.GetType().Name}: {ex.Message}");
+            return null;
+        }
     }
 }

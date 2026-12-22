@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Titanium.Web.Proxy.StreamExtended.Network;
@@ -84,6 +85,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         return FillBufferAsyncSlow(fill, cancellationToken);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private static async ValueTask<bool> FillBufferAsyncSlow(ValueTask<BufferFillResult> fill,
         CancellationToken cancellationToken)
     {
@@ -104,12 +106,25 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         // than a thrown exception once EOF has already been observed.
         if (IsClosed) return new ValueTask<BufferFillResult>(BufferFillResult.EndOfStream);
 
+        // A held header block must reach the peer before this stream waits on it.
+        if (pendingHeaders != null)
+            return FillAfterFlushingPendingHeadersAsync(cancellationToken);
+
         var bytesToRead = streamBuffer.Length - Available;
         if (bytesToRead == 0) return new ValueTask<BufferFillResult>(BufferFillResult.EndOfStream);
 
         return FillBufferWithResultCoreAsync(bytesToRead, cancellationToken);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<BufferFillResult> FillAfterFlushingPendingHeadersAsync(
+        CancellationToken cancellationToken)
+    {
+        await FlushPendingHeadersAsync(cancellationToken);
+        return await FillBufferWithResultAsync(cancellationToken);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<BufferFillResult> FillBufferWithResultCoreAsync(int bytesToRead,
         CancellationToken cancellationToken)
     {

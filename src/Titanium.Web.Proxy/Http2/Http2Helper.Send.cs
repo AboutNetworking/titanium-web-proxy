@@ -7,6 +7,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using Titanium.Tls;
 using Titanium.Web.Proxy.Diagnostics;
 using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Exceptions;
@@ -14,6 +15,7 @@ using Titanium.Web.Proxy.Http;
 using Titanium.Web.Proxy.Http2.Hpack;
 using Titanium.Web.Proxy.Logging;
 using Titanium.Web.Proxy.Models;
+using Titanium.Web.Proxy.Network;
 using Encoder = Titanium.Web.Proxy.Http2.Hpack.Encoder;
 
 namespace Titanium.Web.Proxy.Http2
@@ -55,6 +57,8 @@ namespace Titanium.Web.Proxy.Http2
                     pushPromise ? Http2FrameType.PushPromise : Http2FrameType.Headers, endStream,
                     rr.Priority.HasValue, block, settings.MaxFrameSize);
                 connectionState.EnqueueWriteRented(towardServer, writeLock, output, framed.Array!, framed.Count);
+                if (!towardServer && connectionState.Streams.TryGetValue(frameHeader.StreamId, out var responseState))
+                    responseState.NoteResponseHeadersQueued();
 
                 bool cancelBehindHeaders;
                 lock (rr)
@@ -375,7 +379,7 @@ namespace Titanium.Web.Proxy.Http2
             RentFramedHeaderBlock(frameHeader, frameHeaderBuffer, streamId, type, endStream, hasPriority, data,
                 ReadOnlyMemory<byte>.Empty, maxFrameSize);
 
-        private static ArraySegment<byte> RentFramedHeaderBlock(Http2FrameHeader frameHeader, // NOSONAR S107, S1172 -- Frame fields stay explicit; frameHeaderBuffer retained for call-site IL match.
+        private static ArraySegment<byte> RentFramedHeaderBlock(Http2FrameHeader? frameHeader, // NOSONAR S107, S1172 -- Frame fields stay explicit; frameHeaderBuffer retained for call-site IL match.
             byte[] frameHeaderBuffer, // NOSONAR S1172 -- retained for call-site IL match.
             int streamId, Http2FrameType type, bool endStream, bool hasPriority,
             ReadOnlyMemory<byte> data, ReadOnlyMemory<byte> append, int maxFrameSize)
@@ -391,15 +395,14 @@ namespace Titanium.Web.Proxy.Http2
             var pos = 0;
             var first = true;
 
-            frameHeader.StreamId = streamId;
+            if (frameHeader != null)
+                frameHeader.StreamId = streamId;
 
             do
             {
                 var chunkLength = Math.Min(maxFrameSize, dataLen - pos);
                 var isLast = pos + chunkLength >= dataLen;
-
-                frameHeader.Type = first ? type : Http2FrameType.Continuation;
-                frameHeader.Length = chunkLength;
+                var frameType = first ? type : Http2FrameType.Continuation;
 
                 var flags = (Http2FrameFlag)0;
                 if (isLast)
@@ -410,8 +413,14 @@ namespace Titanium.Web.Proxy.Http2
                     if (hasPriority) flags |= Http2FrameFlag.Priority;
                 }
 
-                frameHeader.Flags = flags;
-                frameHeader.CopyToBuffer(dest.Slice(destPos));
+                if (frameHeader != null)
+                {
+                    frameHeader.Type = frameType;
+                    frameHeader.Length = chunkLength;
+                    frameHeader.Flags = flags;
+                }
+
+                Http2FrameHeader.Write(dest.Slice(destPos), chunkLength, frameType, flags, streamId);
                 destPos += 9;
                 if (chunkLength > 0)
                 {
@@ -546,11 +555,54 @@ namespace Titanium.Web.Proxy.Http2
                 QueueSendHeader(connectionState, towardServer, writeLock, settings, frameHeader,
                     frameHeaderBuffer, rr, endStream: !hasBody && !hasTrailers, output, pushPromise: false);
 
+            var maxFrameSize = settings.MaxFrameSize > 0
+                ? Math.Min(maxDataFrameSize, settings.MaxFrameSize)
+                : maxDataFrameSize;
+
+            // A unary message whose body fits one frame is DATA immediately followed by the terminal trailer
+            // HEADERS. One enqueue means one TCP segment (and one TLS record) instead of the client waiting
+            // for a second flush to learn the call completed, which is the whole latency of a small gRPC call.
+            if (hasBody && hasTrailers && body!.Length <= maxFrameSize
+                && body.Length <= Http2FrameWriter.SmallUnaryFrameBytes)
+            {
+                // Encode the trailer once and reuse those exact bytes either way, so this decision can never
+                // encode a block twice (which would desync the connection's HPACK encoder state).
+                var trailer = RentFramedTrailers(settings, frameHeader, frameHeaderBuffer, streamId,
+                    rr.TrailingHeaders, endStream: true);
+                var pair = Http2FrameIntake.FrameHeaderPrefix + body.Length + trailer.Count;
+                var transferred = false;
+                try
+                {
+                    // The pair is only worth one rent when it still fits the shared pool's 64 KiB
+                    // small-object bucket; past that, stream the DATA and enqueue the trailer separately.
+                    if (PairFitsSmallObjectPool(pair))
+                    {
+                        // SendBody runs off the frame loop, so awaiting credit here is safe. The pair gets
+                        // its own rent, so this trailer block still returns to the pool below.
+                        await QueuePrewrappedBodyWithTrailerAsync(connectionState, towardServer, writeLock,
+                            streamId, body, trailer, flow, output, cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await QueueSendDataAsync(connectionState, towardServer, writeLock, streamId, body,
+                            endStream: false, maxFrameSize, flow, output, cancellationToken).ConfigureAwait(false);
+                        // Ownership of the framed trailer block passes to the writer here.
+                        connectionState.EnqueueWriteRented(towardServer, writeLock, output, trailer.Array!,
+                            trailer.Count);
+                        transferred = true;
+                    }
+                }
+                finally
+                {
+                    if (!transferred)
+                        ArrayPool<byte>.Shared.Return(trailer.Array!);
+                }
+
+                return;
+            }
+
             if (hasBody)
             {
-                var maxFrameSize = settings.MaxFrameSize > 0
-                    ? Math.Min(maxDataFrameSize, settings.MaxFrameSize)
-                    : maxDataFrameSize;
                 // SendBody runs off the frame loop (admission / body-complete); awaiting credit is safe.
                 await QueueSendDataAsync(connectionState, towardServer, writeLock, streamId, body!,
                     endStream: !hasTrailers, maxFrameSize, flow, output, cancellationToken)
@@ -560,6 +612,40 @@ namespace Titanium.Web.Proxy.Http2
             if (hasTrailers)
                 QueueSendTrailer(connectionState, towardServer, writeLock, settings, frameHeader,
                     frameHeaderBuffer, streamId, rr.TrailingHeaders, endStream: true, output);
+        }
+
+        /// <summary>
+        ///     Largest rent the shared pool still answers from the small-object heap. A framed DATA+trailer
+        ///     pair past this size would rent a 128 KiB buffer on every unary call, so it streams instead.
+        /// </summary>
+        private const int SmallObjectPoolBytes = 65_536;
+
+        /// <summary>
+        ///     True when a framed DATA+trailer pair may share one rent. Past
+        ///     <see cref="SmallObjectPoolBytes" /> the pair streams instead, because the extra transport write
+        ///     is cheaper than a large-object-heap rent per unary call.
+        /// </summary>
+        internal static bool PairFitsSmallObjectPool(int pairWireBytes) => pairWireBytes <= SmallObjectPoolBytes;
+
+        /// <summary>
+        ///     Frames one DATA payload and an already-encoded terminal trailer HEADERS block into a single
+        ///     rented buffer and enqueues it once, so a client sees the end of a unary call without a second
+        ///     write. The caller owns <paramref name="trailer" /> and returns it.
+        /// </summary>
+        private static async ValueTask QueuePrewrappedBodyWithTrailerAsync(
+            Http2ConnectionState connectionState, bool towardServer, SemaphoreSlim writeLock, int streamId,
+            byte[] body, ArraySegment<byte> trailer, Http2FlowController flow, Stream output,
+            CancellationToken cancellationToken)
+        {
+            await flow.ReserveAsync(streamId, body.Length, cancellationToken).ConfigureAwait(false);
+
+            var offset = Http2FrameIntake.FrameHeaderPrefix;
+            var total = offset + body.Length + trailer.Count;
+            var rented = ArrayPool<byte>.Shared.Rent(total);
+            Http2FrameHeader.Write(rented, body.Length, Http2FrameType.Data, 0, streamId);
+            body.CopyTo(rented.AsSpan(offset));
+            trailer.AsSpan().CopyTo(rented.AsSpan(offset + body.Length));
+            connectionState.EnqueueWriteRented(towardServer, writeLock, output, rented, total);
         }
 
         /// <summary>
@@ -792,6 +878,33 @@ namespace Titanium.Web.Proxy.Http2
         ///     nested <c>settings.Sync</c>, which would otherwise nest a second lock and the encode inside
         ///     the writeLock and convoy multiplexed streams.
         /// </summary>
+        internal static void EnqueueDirectRequest(Http2Settings settings, Http2FrameHeader frameHeader,
+            byte[] frameHeaderBuffer, int streamId, bool endStream, Http2FrameWriter writer,
+            ReadOnlyMemory<byte> message, in H1FlatRequestHead head, bool https, ReadOnlyMemory<byte> authority)
+        {
+            var encoder = settings.Encoder;
+            if (encoder == null)
+            {
+                encoder = new Encoder(RfcDefaultHeaderTableSize);
+                settings.Encoder = encoder;
+            }
+
+            var ms = settings.GetEncodeStream();
+            var encodeWriter = settings.GetEncodeWriter();
+            var minSize = settings.MinHeaderTableSizeSinceLastEncode;
+            var curSize = settings.HeaderTableSize;
+            if (encoder.MaxHeaderTableSize != minSize)
+                encoder.SetMaxHeaderTableSize(encodeWriter, minSize);
+            if (encoder.MaxHeaderTableSize != curSize)
+                encoder.SetMaxHeaderTableSize(encodeWriter, curSize);
+            settings.NotifyHeaderBlockEncoded();
+            H1H2DirectWire.EncodeRequest(encoder, encodeWriter, message, head, https, authority);
+            encodeWriter.Flush();
+            var framed = RentFramedHeaderBlock(frameHeader, frameHeaderBuffer, streamId, Http2FrameType.Headers,
+                endStream, false, GetMemoryStreamMemory(ms), settings.MaxFrameSize);
+            writer.EnqueueRented(framed.Array!, framed.Count);
+        }
+
         internal static void EnqueueHeader(Http2Settings settings, Http2FrameHeader frameHeader, // NOSONAR S107 -- Frame-writing state is kept explicit for this low-level helper.
             byte[] frameHeaderBuffer, RequestResponseBase rr, bool endStream, Http2FrameWriter writer,
             bool pushPromise = false, bool encoderAlreadyExclusive = false)
@@ -854,12 +967,96 @@ namespace Titanium.Web.Proxy.Http2
         }
 
         /// <summary>
-        ///     Frames <paramref name="data"/> as one or more DATA frames and enqueues them. Caller must
-        ///     already have reserved flow-control credit for the payload. Does not take a lock — the
-        ///     dedicated writer serializes bytes.
+        ///     Largest wire image of one DATA batch. Four full 16,384-byte frames plus their 9-byte headers
+        ///     are 65,572 bytes and would rent past the 64 KiB pool bucket, so a batch stops at the last full
+        ///     frame that fits. Shortening that frame to fill the budget leaves a window scrap below
+        ///     <see cref="Http2FlowController.PartialDataFrameFloor"/>, and a peer that replenishes only once
+        ///     it has seen the whole 65,535-byte window never sends the update the sender is waiting on.
         /// </summary>
+        internal const int DataBatchWireBytes = 65448;
+
+        internal const int DataBatchMaxFrames = 4;
+
+        /// <summary>
+        /// DATA payload that seals as one TLS 1.3 record: one batched plaintext minus the 9-byte frame header.
+        /// Four of those frames are <see cref="DataBatchWireBytes"/> and one transport write.
+        /// </summary>
+        internal static int TlsAlignedDataFrame(int connectionMaxFrame)
+        {
+            // Tls13BatchedPlaintext is 16,362 at compile time, so the aligned payload is always positive.
+            var aligned = TlsStream.Tls13BatchedPlaintext - 9;
+            if (connectionMaxFrame <= 0)
+                connectionMaxFrame = 16384;
+            return aligned < connectionMaxFrame ? aligned : connectionMaxFrame;
+        }
+
+        internal readonly record struct DataBatchPlan(int Payload, int Wire);
+
+        /// <summary>
+        ///     How many origin bytes to frame into one client write. Returns an empty plan when send credit
+        ///     is below <see cref="Http2FlowController.PartialDataFrameFloor"/> so the caller waits for a
+        ///     window update instead of emitting a tiny frame. Packs full frames only. A frame is shorter
+        ///     than <paramref name="maxFrameSize"/> only when that is the rest of the body, or the rest of
+        ///     the send window and it is still at least the floor. A full frame that does not fit the rent
+        ///     waits for the next write.
+        /// </summary>
+        internal static DataBatchPlan PlanDataBatch(int maxFrameSize, long remaining, int availableCredit)
+        {
+            if (maxFrameSize <= 0)
+                maxFrameSize = 16384;
+            if (remaining <= 0 || availableCredit < Http2FlowController.PartialDataFrameFloor)
+                return default;
+
+            var budget = remaining < availableCredit ? remaining : availableCredit;
+            var payload = 0;
+            var wire = 0;
+            for (var frame = 0; frame < DataBatchMaxFrames && payload < budget; frame++)
+            {
+                var room = DataBatchWireBytes - wire - 9;
+                if (room <= 0)
+                    break;
+
+                var left = budget - payload;
+                int take;
+                if (left >= maxFrameSize)
+                {
+                    if (room < maxFrameSize)
+                        break;
+                    take = maxFrameSize;
+                }
+                else if (left < Http2FlowController.PartialDataFrameFloor && left < remaining - payload)
+                {
+                    break;
+                }
+                else
+                {
+                    if (left > room)
+                        break;
+                    take = (int)left;
+                }
+
+                payload += take;
+                wire += 9 + take;
+            }
+
+            return new DataBatchPlan(payload, wire);
+        }
+
+        /// <summary>
+        ///     Frames <paramref name="data"/> as one or more DATA frames and enqueues them. Caller must already
+        ///     have reserved flow-control credit for the payload. Does not take a lock — the dedicated writer
+        ///     serializes bytes.
+        /// </summary>
+        /// <remarks>
+        ///     Each frame header shares one rented buffer with its payload, and consecutive frames are grouped
+        ///     into runs that still fit the shared pool's 64 KiB small-object bucket. One 64 KiB rent per frame
+        ///     was the shape this replaced; one rent per run removes the extra allocations and copies while
+        ///     keeping every buffer inside the small-object heap, which a single buffer for a multi-frame body
+        ///     would not (a 64 KiB payload plus its frame headers crosses 65,536 bytes and lands on the
+        ///     large-object heap on every response).
+        /// </remarks>
         internal static void EnqueueDataFrames(Http2FrameWriter writer, int streamId, ReadOnlyMemory<byte> data,
-            bool endStream, int maxFrameSize)
+            bool endStream, int maxFrameSize, bool flushImmediately = false)
         {
             if (maxFrameSize <= 0) maxFrameSize = 16384;
 
@@ -870,15 +1067,61 @@ namespace Titanium.Web.Proxy.Http2
                 return;
             }
 
+            // One run is every full frame that still fits a single TLS batch (65,448 wire bytes).
+            // Four full 16,384-byte frames are 65,572 and would rent a 128 KiB buffer. The run stops
+            // rather than shortening a frame: a short frame leaves a window scrap the peer does not
+            // replenish. The body's own tail is the only frame shorter than the max.
             var pos = 0;
             while (pos < data.Length)
             {
-                var frameLength = Math.Min(maxFrameSize, data.Length - pos);
-                var isLast = pos + frameLength >= data.Length;
-                var flags = isLast && endStream ? Http2FrameFlag.EndStream : (Http2FrameFlag)0;
-                EnqueueControlFrame(writer, Http2FrameType.Data, flags, streamId,
-                    data.Span.Slice(pos, frameLength));
-                pos += frameLength;
+                var runLength = 0;
+                var runWire = 0;
+                while (pos + runLength < data.Length)
+                {
+                    var room = DataBatchWireBytes - runWire - 9;
+                    if (room <= 0)
+                        break;
+
+                    var left = data.Length - pos - runLength;
+                    int take;
+                    if (left >= maxFrameSize)
+                    {
+                        if (room < maxFrameSize)
+                            break;
+                        take = maxFrameSize;
+                    }
+                    else
+                    {
+                        if (left > room)
+                            break;
+                        take = left;
+                    }
+
+                    runLength += take;
+                    runWire += 9 + take;
+                }
+
+                if (runLength <= 0)
+                    break;
+
+                var rented = ArrayPool<byte>.Shared.Rent(runWire);
+
+                var offset = 0;
+                var cursor = 0;
+                while (cursor < runLength)
+                {
+                    var frameLength = Math.Min(maxFrameSize, runLength - cursor);
+                    var isLast = pos + cursor + frameLength >= data.Length;
+                    var flags = isLast && endStream ? Http2FrameFlag.EndStream : (Http2FrameFlag)0;
+                    Http2FrameHeader.Write(rented.AsSpan(offset), frameLength, Http2FrameType.Data, flags, streamId);
+                    offset += 9;
+                    data.Span.Slice(pos + cursor, frameLength).CopyTo(rented.AsSpan(offset));
+                    offset += frameLength;
+                    cursor += frameLength;
+                }
+
+                writer.EnqueueRented(rented, offset, flushImmediately);
+                pos += runLength;
             }
         }
 
@@ -1407,76 +1650,160 @@ namespace Titanium.Web.Proxy.Http2
             }
 
             /// <summary>
-            ///     Reads origin bytes directly into pre-sized DATA frame buffers (header + payload),
-            ///     reserves flow-control credit, and enqueues for the client frame writer.
+            ///     Reads origin bytes into as many as four DATA frames and enqueues that image once,
+            ///     so one TLS write carries the chunk. A single 16 KiB frame is its own record and send.
             /// </summary>
-            internal async ValueTask CopyFromAsync(Func<Memory<byte>, CancellationToken, ValueTask<int>> readAsync, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
+            internal async ValueTask CopyFromAsync(Func<Memory<byte>, CancellationToken, ValueTask<int>> readAsync,
                 CancellationToken cancellationToken)
             {
                 while (true)
                 {
-                    var remaining = expectedLength >= 0
-                        ? expectedLength - BytesWritten
-                        : maxFrameSize;
-                    if (expectedLength >= 0 && remaining <= 0)
+                    var remaining = expectedLength >= 0 ? expectedLength - BytesWritten : long.MaxValue;
+                    if (remaining <= 0)
                         break;
 
-                    // Size the frame to currently advertised credit when that credit is a usable
-                    // partial frame (for example 16,383 bytes left in a 65,535 window). ReserveAsync
-                    // is still all-or-nothing and remains the accounting arbiter if the snapshot is stale.
-                    var payloadCap = Http2FlowController.SelectDataPayloadCap(
-                        maxFrameSize, remaining, flow.AvailableSendCredit(streamId));
-                    if (payloadCap <= 0)
-                        break;
-                    var rented = ArrayPool<byte>.Shared.Rent(9 + payloadCap);
-                    var read = 0;
-                    try
+                    var plan = PlanDataBatch(maxFrameSize, remaining, flow.AvailableSendCredit(streamId));
+                    if (plan.Payload > 0)
                     {
-                        while (read < payloadCap)
+                        if (!await CopyDataBatchAsync(readAsync, plan, cancellationToken).ConfigureAwait(false))
+                            break;
+                        continue;
+                    }
+
+                    if (!await CopyOneDataFrameAsync(readAsync, remaining, cancellationToken).ConfigureAwait(false))
+                        break;
+                }
+            }
+
+            /// <summary>
+            ///     One DATA frame, used when the send window is too small to fill a batch. The read happens
+            ///     before <see cref="Http2FlowController.ReserveAsync"/> so a stalled window does not block
+            ///     the origin read that already has bytes.
+            /// </summary>
+            private async ValueTask<bool> CopyOneDataFrameAsync(
+                Func<Memory<byte>, CancellationToken, ValueTask<int>> readAsync,
+                long remaining,
+                CancellationToken cancellationToken)
+            {
+                var payloadCap = Http2FlowController.SelectDataPayloadCap(
+                    maxFrameSize, remaining, flow.AvailableSendCredit(streamId));
+                if (payloadCap <= 0)
+                    return false;
+
+                var rented = ArrayPool<byte>.Shared.Rent(9 + payloadCap);
+                var transferred = false;
+                var read = 0;
+                try
+                {
+                    while (read < payloadCap)
+                    {
+                        var n = await readAsync(rented.AsMemory(9 + read, payloadCap - read), cancellationToken)
+                            .ConfigureAwait(false);
+                        if (n == 0)
+                            break;
+                        read += n;
+                    }
+
+                    if (read == 0)
+                        return false;
+
+                    var endStream = expectedLength >= 0 && BytesWritten + read >= expectedLength;
+                    Http2FrameHeader.Write(
+                        rented, read, Http2FrameType.Data,
+                        endStream ? Http2FrameFlag.EndStream : 0, streamId);
+                    var more = await EnqueueCopiedDataAsync(rented, 9 + read, read, cancellationToken)
+                        .ConfigureAwait(false);
+                    transferred = true;
+                    return more;
+                }
+                finally
+                {
+                    if (!transferred)
+                        ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
+
+            private async ValueTask<bool> CopyDataBatchAsync(
+                Func<Memory<byte>, CancellationToken, ValueTask<int>> readAsync,
+                DataBatchPlan plan,
+                CancellationToken cancellationToken)
+            {
+                var rented = ArrayPool<byte>.Shared.Rent(plan.Wire);
+                var transferred = false;
+                var filled = 0;
+                var offset = 0;
+                try
+                {
+                    while (filled < plan.Payload && offset < plan.Wire)
+                    {
+                        var room = plan.Wire - offset - 9;
+                        if (room <= 0)
+                            break;
+                        var framePayload = plan.Payload - filled;
+                        if (framePayload > maxFrameSize)
+                            framePayload = maxFrameSize;
+                        if (framePayload > room)
+                            framePayload = room;
+
+                        var got = 0;
+                        while (got < framePayload)
                         {
-                            var n = await readAsync(rented.AsMemory(9 + read, payloadCap - read), cancellationToken)
+                            var n = await readAsync(
+                                    rented.AsMemory(offset + 9 + got, framePayload - got), cancellationToken)
                                 .ConfigureAwait(false);
                             if (n == 0)
                                 break;
-                            read += n;
+                            got += n;
                         }
 
-                        if (read == 0)
-                        {
-                            ArrayPool<byte>.Shared.Return(rented);
-                            rented = null!;
+                        if (got == 0)
                             break;
-                        }
 
-                        var endStream = expectedLength >= 0 && BytesWritten + read >= expectedLength;
-                        // Prefer non-blocking reserve when the peer window already has room (typical
-                        // after SETTINGS / WINDOW_UPDATE); avoid a Task alloc per 16 KiB frame.
-                        if (!flow.TryReserve(streamId, read))
-                            await flow.ReserveAsync(streamId, read, this.cancellationToken).ConfigureAwait(false);
-                        var dataFrameHeader = new Http2FrameHeader
-                        {
-                            StreamId = streamId,
-                            Type = Http2FrameType.Data,
-                            Length = read,
-                            Flags = endStream ? Http2FrameFlag.EndStream : 0
-                        };
-                        dataFrameHeader.CopyToBuffer(rented);
-                        connectionState.EnqueueWriteRented(towardServer: false, connectionState.ClientWriteLock,
-                            clientStream, rented, 9 + read);
-                        rented = null!; // ownership transferred
-                        BytesWritten += read;
-                        if (endStream)
-                        {
-                            endStreamSent = true;
+                        var endStream = expectedLength >= 0 && BytesWritten + filled + got >= expectedLength;
+                        Http2FrameHeader.Write(
+                            rented.AsSpan(offset), got, Http2FrameType.Data,
+                            endStream ? Http2FrameFlag.EndStream : 0, streamId);
+                        offset += 9 + got;
+                        filled += got;
+                        if (got < framePayload || endStream)
                             break;
-                        }
                     }
-                    finally
-                    {
-                        if (rented != null)
-                            ArrayPool<byte>.Shared.Return(rented);
-                    }
+
+                    if (filled == 0)
+                        return false;
+
+                    var more = await EnqueueCopiedDataAsync(rented, offset, filled, cancellationToken)
+                        .ConfigureAwait(false);
+                    transferred = true;
+                    return more && filled == plan.Payload;
                 }
+                finally
+                {
+                    if (!transferred)
+                        ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
+
+            /// <summary>
+            ///     Reserves <paramref name="payload"/> bytes and transfers <paramref name="rented"/> to the
+            ///     frame writer. Returns false when this write carried END_STREAM.
+            /// </summary>
+            private async ValueTask<bool> EnqueueCopiedDataAsync(
+                byte[] rented, int wire, int payload, CancellationToken cancellationToken)
+            {
+                if (!flow.TryReserve(streamId, payload))
+                    await flow.ReserveAsync(streamId, payload, cancellationToken).ConfigureAwait(false);
+
+                connectionState.EnqueueWriteRented(towardServer: false, connectionState.ClientWriteLock,
+                    clientStream, rented, wire);
+                BytesWritten += payload;
+                if (expectedLength >= 0 && BytesWritten >= expectedLength)
+                {
+                    endStreamSent = true;
+                    return false;
+                }
+
+                return true;
             }
 
             internal Task CompleteAsync()
@@ -1503,6 +1830,8 @@ namespace Titanium.Web.Proxy.Http2
         private sealed class NoOpHeaderListener : IHeaderListener
         {
             public static readonly NoOpHeaderListener Instance = new(); // NOSONAR S1144 -- reserved singleton for compressed-relay decode
+
+            public bool RetainsHeaderBuffers => false;
 
             public void AddHeader(ByteString name, ByteString value, bool sensitive)
             {

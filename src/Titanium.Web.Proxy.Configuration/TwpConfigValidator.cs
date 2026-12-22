@@ -3,6 +3,8 @@ using System.Net;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using Titanium.Web.Proxy;
+using Titanium.Web.Proxy.Abstractions;
 using Titanium.Web.Proxy.Abstractions.Clusters;
 using Titanium.Web.Proxy.Abstractions.Network;
 using Titanium.Web.Proxy.Abstractions.Plugins;
@@ -26,7 +28,7 @@ public static class TwpConfigValidator
 
     private static readonly HashSet<string> KnownListenerTypes = new(StringComparer.OrdinalIgnoreCase)
     {
-        "explicit", "transparent", "socks", "quic", "masque", "udp", "webtransport",
+        "explicit", "explicit-quic", "transparent", "transparent-quic", "socks", "quic", "masque", "udp", "webtransport",
     };
 
     private static readonly HashSet<string> KnownProxyTypes = new(StringComparer.OrdinalIgnoreCase)
@@ -59,6 +61,7 @@ public static class TwpConfigValidator
         ValidateListenerOverlaps(config, errors);
         ValidateScriptWiring(config, errors);
         ValidateServer(config.Server, errors);
+        ValidateManagedOnlyFeatures(config, errors);
         ValidateZoneAware(config, errors);
         ValidateTcpTlsListeners(config, errors);
         ValidateOverload(config.Server?.Overload, errors);
@@ -2309,7 +2312,7 @@ public static class TwpConfigValidator
 
         if (!string.IsNullOrWhiteSpace(listener.Type) && !KnownListenerTypes.Contains(listener.Type))
         {
-            errors.Add($"Listener type '{listener.Type}' is unknown (explicit, transparent, socks, quic, masque, udp, webtransport).");
+            errors.Add($"Listener type '{listener.Type}' is unknown (explicit, explicit-quic, transparent, transparent-quic, socks, quic, masque, udp, webtransport).");
         }
 
         if (listener.MaxCachedConnections is <= 0)
@@ -2691,11 +2694,52 @@ public static class TwpConfigValidator
         }
     }
 
+    private static void ValidateManagedOnlyFeatures(TwpConfig config, List<string> errors)
+    {
+        // Omitted managedTls and managedStack follow the library default, which is on.
+        bool managedTls = config.Server?.ManagedTls ?? config.Server?.ManagedStack ?? true;
+        foreach (ClusterConfig cluster in config.Clusters ?? [])
+        {
+            string? profile = cluster.HttpClient?.Fingerprint;
+            if (string.IsNullOrWhiteSpace(profile))
+            {
+                continue;
+            }
+
+            if (!profile.Equals("chrome", StringComparison.OrdinalIgnoreCase))
+            {
+                errors.Add($"Cluster '{cluster.Id}' httpClient.fingerprint '{profile}' is unknown. The known profile is chrome.");
+                continue;
+            }
+
+            if (!managedTls)
+            {
+                errors.Add(new ManagedStackRequiredException("Upstream fingerprint evasion", "UseManagedTlsStack").Message);
+            }
+
+            string? fips = Titanium.Tls.FipsEnvironment.ManagedStackRefusal(true, config.Server?.ManagedStackFipsOverride == true);
+            if (fips is not null)
+            {
+                errors.Add(fips + " Upstream fingerprint evasion will not match a browser under the FIPS-approved algorithm set.");
+            }
+        }
+    }
+
     private static void ValidateServer(ServerConfig? server, List<string> errors)
     {
         if (server is null)
         {
             return;
+        }
+
+        // An explicit true in the file is refused under FIPS without an override.
+        // An omitted key is the library default and is not an explicit request; Start falls back instead.
+        bool managedRequested = server.ManagedStack == true || server.ManagedTls == true || server.ManagedQuic == true;
+        string? fipsRefusal = Titanium.Tls.FipsEnvironment.ManagedStackRefusal(
+            managedRequested, server.ManagedStackFipsOverride == true);
+        if (fipsRefusal is not null)
+        {
+            errors.Add(fipsRefusal);
         }
 
         if (!string.IsNullOrWhiteSpace(server.Profile) && !KnownProfiles.Contains(server.Profile))
@@ -2710,23 +2754,8 @@ public static class TwpConfigValidator
             errors.Add($"server.originHttpVersionPolicy '{server.OriginHttpVersionPolicy}' is unknown.");
         }
 
-        if (!string.IsNullOrWhiteSpace(server.CheckCertificateRevocation) &&
-            !Enum.TryParse(typeof(System.Security.Cryptography.X509Certificates.X509RevocationMode),
-                server.CheckCertificateRevocation, ignoreCase: true, out _))
-        {
-            errors.Add($"server.checkCertificateRevocation '{server.CheckCertificateRevocation}' is unknown.");
-        }
-
-        if (!string.IsNullOrWhiteSpace(server.DnsServerEndPoint) && !TryParseIpEndPoint(server.DnsServerEndPoint))
-            errors.Add($"server.dnsServerEndPoint '{server.DnsServerEndPoint}' is not a host:port address.");
-
-        if (server.DecryptFailureBypassTtlMinutes is <= 0)
-            errors.Add("server.decryptFailureBypassTtlMinutes must be positive.");
-        if (server.DecryptFailureBypassMaxEntries is <= 0)
-            errors.Add("server.decryptFailureBypassMaxEntries must be positive.");
-        if (server.DecryptFailureBypassThreshold is <= 0)
-            errors.Add("server.decryptFailureBypassThreshold must be positive.");
-
+        ValidateServerTransport(server, errors);
+        ValidateDecryptBypass(server, errors);
         ValidateForwardedHeaders(server.ForwardedHeaders, errors);
         ValidateTls(server.Tls, errors);
         ValidateTimeouts(server.Timeouts, errors);
@@ -2741,6 +2770,46 @@ public static class TwpConfigValidator
         ValidateAdmin(server.Admin, errors);
         ValidateResponseCompression(server.ResponseCompression, errors);
         ValidateRequestDecompression(server.RequestDecompression, errors);
+    }
+
+    private static void ValidateServerTransport(ServerConfig server, List<string> errors)
+    {
+        if (!string.IsNullOrWhiteSpace(server.LinuxTransport)
+            && (!Enum.TryParse<LinuxTransportMode>(server.LinuxTransport.Trim(), ignoreCase: true, out LinuxTransportMode linuxTransport)
+                || !Enum.IsDefined(linuxTransport)))
+        {
+            errors.Add($"server.linuxTransport '{server.LinuxTransport}' is unknown (Auto, Epoll, IoUring, NetworkStream).");
+        }
+
+        if (server.IoUringShards is int ioUringShards && ioUringShards is < 1 or > 16)
+        {
+            errors.Add($"server.ioUringShards {ioUringShards} is outside 1..16.");
+        }
+
+        if (server.IoUringBuffers is int ioUringBuffers && ioUringBuffers is < 8 or > 4096)
+        {
+            errors.Add($"server.ioUringBuffers {ioUringBuffers} is outside 8..4096.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(server.CheckCertificateRevocation) &&
+            !Enum.TryParse(typeof(System.Security.Cryptography.X509Certificates.X509RevocationMode),
+                server.CheckCertificateRevocation, ignoreCase: true, out _))
+        {
+            errors.Add($"server.checkCertificateRevocation '{server.CheckCertificateRevocation}' is unknown.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(server.DnsServerEndPoint) && !TryParseIpEndPoint(server.DnsServerEndPoint))
+            errors.Add($"server.dnsServerEndPoint '{server.DnsServerEndPoint}' is not a host:port address.");
+    }
+
+    private static void ValidateDecryptBypass(ServerConfig server, List<string> errors)
+    {
+        if (server.DecryptFailureBypassTtlMinutes is <= 0)
+            errors.Add("server.decryptFailureBypassTtlMinutes must be positive.");
+        if (server.DecryptFailureBypassMaxEntries is <= 0)
+            errors.Add("server.decryptFailureBypassMaxEntries must be positive.");
+        if (server.DecryptFailureBypassThreshold is <= 0)
+            errors.Add("server.decryptFailureBypassThreshold must be positive.");
     }
 
     private static readonly string[] OtlpProtocolNames = ["grpc", "http"];
@@ -3102,6 +3171,7 @@ public static class TwpConfigValidator
         RequirePositiveIfSet(limits.MaxOpenHeaderBlockDurationSeconds, "server.limits.maxOpenHeaderBlockDurationSeconds", errors);
         RequirePositiveIfSet(limits.MaxCachedConnectionsPerHost, "server.limits.maxCachedConnectionsPerHost", errors);
         RequirePositiveIfSet(limits.MaxOriginHttp2ConnectionsPerAuthority, "server.limits.maxOriginHttp2ConnectionsPerAuthority", errors);
+        RequirePositiveIfSet(limits.MaxOriginQuicConnectionsPerAuthority, "server.limits.maxOriginQuicConnectionsPerAuthority", errors);
         RequirePositiveIfSet(limits.MaxCertificateCacheEntries, "server.limits.maxCertificateCacheEntries", errors);
         RequirePositiveIfSet(limits.MaxCertificateDiskCacheEntries, "server.limits.maxCertificateDiskCacheEntries", errors);
         RequireNonNegative(limits.MaxBufferedBodyBytes, "server.limits.maxBufferedBodyBytes", errors);
@@ -3489,10 +3559,12 @@ public static class TwpConfigValidator
                     $"Listener port {listener.Port}: acceptProxyProtocol is set with no trustedProxyProtocolSources. Any peer may send a preamble.");
             }
 
-            if (listener.AltSvc is not null && listener.EnableHttp3 == false)
+            if (listener.AltSvc is { Enabled: not false }
+                && listener.EnableHttp3 != true
+                && listener.AltSvc.Port is not (>= 1 and <= 65535))
             {
                 warnings.Add(
-                    $"Listener port {listener.Port}: altSvc is set but HTTP/3 is off, so the header is not injected.");
+                    $"Listener port {listener.Port}: altSvc is enabled without enableHttp3 or altSvc.port. Startup rejects that listener.");
             }
 
             if (string.Equals(listener.Type, "masque", StringComparison.OrdinalIgnoreCase)

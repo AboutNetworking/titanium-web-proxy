@@ -36,6 +36,9 @@ internal sealed class ChildProcessStack : IAsyncDisposable
     public string? DiscoveryFilePath { get; }
     public int? OriginHttpPort { get; }
 
+    /// <summary>Loopback echo port an opaque tunnel arm connects to through the proxy.</summary>
+    public int? TunnelTargetPort { get; }
+
     /// <summary>
     ///     PID of the proxy child. Null for origin-direct arms. Use for <c>dotnet-dump</c> / <c>dotnet-trace</c>.
     /// </summary>
@@ -56,7 +59,8 @@ internal sealed class ChildProcessStack : IAsyncDisposable
         string? loadGenerator = null, int? quicPort = null, int? originQuicPort = null,
         string? yarpVersion = null, string? controlPlaneUrl = null, string? controlPlaneSecret = null,
         string? dashboardUrl = null, string? authorizationBearer = null, string? discoveryFilePath = null,
-        int? originHttpPort = null, string? haproxyVersion = null, string? envoyVersion = null)
+        int? originHttpPort = null, string? haproxyVersion = null, string? envoyVersion = null,
+        int? tunnelTargetPort = null)
     {
         this.originProcess = originProcess;
         this.originStdout = originStdout;
@@ -80,6 +84,7 @@ internal sealed class ChildProcessStack : IAsyncDisposable
         AuthorizationBearer = authorizationBearer;
         DiscoveryFilePath = discoveryFilePath;
         OriginHttpPort = originHttpPort;
+        TunnelTargetPort = tunnelTargetPort;
         ProxyProcessId = proxyProcess?.Id;
         IsCombinedServe = originProcess == null ||
                           (proxyProcess != null && ReferenceEquals(originProcess, proxyProcess));
@@ -97,7 +102,7 @@ internal sealed class ChildProcessStack : IAsyncDisposable
         var certDir = LoopbackCertificateAuthority.SeedDirectory();
         var childEnv = BuildChildEnv(workload, certDir, enableHttpInterception, mutateHttpInterception, mode);
 
-        var origin = StartChild(exe, FormatOriginSpawnArgs(mode, workload), childEnv);
+        var origin = StartChild(exe, FormatOriginSpawnArgs(mode, workload), OriginChildEnv(childEnv));
         Dictionary<string, string> originLines;
         try
         {
@@ -151,7 +156,7 @@ internal sealed class ChildProcessStack : IAsyncDisposable
             proxyArgs.Append(CultureInfo.InvariantCulture, $" --max-cached-connections {m}");
         proxyArgs.Append(FormatOriginWorkloadArgs(workload));
 
-        var proxy = StartChild(exe, proxyArgs.ToString(), childEnv);
+        var proxy = StartChild(exe, proxyArgs.ToString(), ProxyChildEnv(childEnv));
         Dictionary<string, string> proxyLines;
         try
         {
@@ -194,7 +199,8 @@ internal sealed class ChildProcessStack : IAsyncDisposable
             discoveryFilePath: TryGet(proxyLines, "discovery_file"),
             originHttpPort: originHttpPort,
             haproxyVersion: haproxyVersion,
-            envoyVersion: envoyVersion);
+            envoyVersion: envoyVersion,
+            tunnelTargetPort: TryParseInt(proxyLines, "tunnel_target_port"));
         if (stack.OriginProcessId is null)
             throw new InvalidOperationException("Ramp requires a split origin child; combined --serve is not used.");
         return stack;
@@ -234,6 +240,13 @@ internal sealed class ChildProcessStack : IAsyncDisposable
 
         return mode switch
         {
+        // The shipped CLI's Auto mode offers h2 to a client only after it has probed the origin and
+        // seen an h2 ALPN answer over TLS. A cleartext H1 origin therefore makes it advertise
+        // http/1.1 only, and a client h2 request dies with "no application protocol". The arm
+        // consequently needs an HTTPS h2 origin, which is exactly the library `reverse-http2` wire.
+        ProbeMode.TwpCliReverseHttp2 => OriginRecipe.HttpsOnly,
+        // The shipped CLI H3 arm is a dual-listen H3 terminate onto a cleartext H1 origin.
+        ProbeMode.TwpCliReverseHttp3Cleartext => OriginRecipe.CleartextH1,
         ProbeMode.ReverseHttp2ToH2c or ProbeMode.ReverseH2cToH2c
             or ProbeMode.YarpReverseHttp2ToH2c or ProbeMode.YarpReverseH2cToH2c
             or ProbeMode.ReverseHttp3ToH2c or ProbeMode.YarpReverseHttp3ToH2c
@@ -253,6 +266,7 @@ internal sealed class ChildProcessStack : IAsyncDisposable
             or ProbeMode.EnvoyReverseHttp2ToHttpsHttp1 or ProbeMode.EnvoyReverseHttp3ToHttpsHttp1 =>
             OriginRecipe.HttpsHttp1Only,
         ProbeMode.ExplicitHttp1Multi or ProbeMode.ExplicitHttp2Multi => OriginRecipe.HttpsMulti,
+        ProbeMode.ForwardHttps or ProbeMode.TwpCliForwardHttps => OriginRecipe.HttpsHttp1Only,
         ProbeMode.ReverseHttp2 or ProbeMode.ReverseH2c or ProbeMode.YarpReverseH2c
             or ProbeMode.ReverseHttp11ToHttp2 or ProbeMode.YarpReverseHttp11ToHttp2
             or ProbeMode.ReverseHttp1PlainToHttp2 or ProbeMode.YarpReverseHttp1PlainToHttp2
@@ -311,18 +325,41 @@ internal sealed class ChildProcessStack : IAsyncDisposable
             env["TWP_RPS_CAPTURE_TLS"] = "1";
         if (workload.IsHttp2WebSocket)
             env["TWP_RPS_ENABLE_RFC8441"] = "1";
+        // A TLS 1.2 arm must pin the proxy child's listener to 1.2 as well, or the client's
+        // 1.2-only handshake has nothing to negotiate with.
+        if (workload.IsTls12)
+            env[TitaniumCliHost.Tls12EnvironmentVariable] = "1";
+        // The strict Expect: 100-continue arm needs the proxy to forward the interim response;
+        // the product default drains the body first, so the client would only see its fallback.
+        if (workload.IsExpectContinue)
+            env[TitaniumCliHost.Strict100ContinueEnvironmentVariable] = "1";
         if (mode is ProbeMode.TwpCliPlusCacheHitHttp1)
             env["TWP_RPS_ORIGIN_CACHE_CONTROL"] = "public, max-age=60";
         // Forward Mac parity pool-pick digs into the proxy child (ProcessStartInfo env is a copy;
         // explicit forward avoids surprises when the parent only exported the vars briefly).
-        foreach (var key in new[] { "TWP_DIAG_POOL_PICK", "TWP_DIAG_POOL_PICK_OUT", "TWP_RPS_STAGE_TIMING" })
+        foreach (var key in new[] { "TWP_DIAG_POOL_PICK", "TWP_DIAG_POOL_PICK_OUT", "TWP_RPS_STAGE_TIMING", "TWP_H3_ERROR_LOG" })
         {
             var value = Environment.GetEnvironmentVariable(key);
             if (!string.IsNullOrEmpty(value))
                 env[key] = value;
         }
 
+        if (OperatingSystem.IsMacOS())
+        {
+            // Proven macOS socket defaults. Applied only when the operator has not already set them,
+            // and only for children, so Linux and Windows runs keep their runtime defaults.
+            SetChildDefault(env, "DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS", "1");
+            SetChildDefault(env, "DOTNET_SYSTEM_NET_SOCKETS_THREAD_COUNT", "1");
+            SetChildDefault(env, "DOTNET_ThreadPool_UnfairSemaphoreSpinLimit", "0");
+        }
+
         return env;
+    }
+
+    private static void SetChildDefault(Dictionary<string, string> env, string name, string value)
+    {
+        if (!env.ContainsKey(name) && string.IsNullOrEmpty(Environment.GetEnvironmentVariable(name)))
+            env[name] = value;
     }
 
     private static int? TryParseUrlPort(Dictionary<string, string> map, string key)
@@ -351,6 +388,10 @@ internal sealed class ChildProcessStack : IAsyncDisposable
             sb.Append(" --websocket");
         if (workload.IsGrpc)
             sb.Append(" --grpc");
+        // The child re-derives the workload from these args, so a flag missing here makes the child
+        // run a different shape than the parent measured.
+        if (workload.IsExpectContinue)
+            sb.Append(" --expect-100-continue");
         // Lossy serve children need IsLossy so H2→H1 hosts can set MaxConcurrentStreams=8.
         if (workload.DelayMs > 0)
             sb.Append(CultureInfo.InvariantCulture, $" --delay-ms {workload.DelayMs}");
@@ -379,6 +420,63 @@ internal sealed class ChildProcessStack : IAsyncDisposable
         proxyProcess?.Dispose();
         if (originProcess != null && !ReferenceEquals(originProcess, proxyProcess))
             originProcess.Dispose();
+    }
+
+    /// <summary>
+    /// Child environment for the proxy process, which must run the garbage collector the shipped binary runs.
+    /// </summary>
+    /// <remarks>
+    /// Every child here is this probe's own executable, so it inherits the probe's runtime configuration. The probe hosts a
+    /// load generator over many concurrent connections and asks for Server GC on that basis, while the shipped
+    /// <c>titanium</c> binary keeps the desktop default of Workstation GC. Measuring a proxy child under Server GC therefore
+    /// measures a collector the product never runs: eight heaps commit against a small live set, so resident memory follows
+    /// the committed heap instead of the data. The same 256 KiB body cell that reported about 994 MiB of resident memory for
+    /// the proxy child reported about 205 MiB with Workstation GC, and the measured rate did not move. The collector is set on
+    /// the proxy child explicitly so an arm matches what an operator gets from the shipped binary, and the load generator
+    /// keeps Server GC. This is not a benchmark-only shortcut: it removes a harness-only difference rather than adding one.
+    /// </remarks>
+    private static Dictionary<string, string> ProxyChildEnv(Dictionary<string, string> childEnv)
+    {
+        var env = new Dictionary<string, string>(childEnv, StringComparer.Ordinal)
+        {
+            ["DOTNET_gcServer"] = "0"
+        };
+        return env;
+    }
+
+    /// <summary>
+    /// Origin-child environment. On macOS it forces the Secure Transport SslStream backend even when the
+    /// probe itself (and therefore the inherited environment) selected Network.framework.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The probe sets <c>DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK=1</c> so the load generator can
+    /// negotiate TLS 1.3 on a Mac, and every child inherits it. That is correct for the proxy children,
+    /// which serve one handshake per client connection, and wrong for the origin child: Network.framework
+    /// collapses under concurrent server-side handshakes (about one or two per process) and can abort the
+    /// process in <c>SafeDeleteNwContext</c> when the peer resets a connection
+    /// (<see href="https://github.com/dotnet/runtime/issues/138774">dotnet/runtime#138774</see>). With the
+    /// variable inherited, every <c>h2tls-h2tls</c> and <c>h2tls-h2tls-lossy</c> row on a Mac measured
+    /// <b>0 RPS at 100% errors</b> for Titanium, HAProxy, and YARP alike — the origin died, not the proxy.
+    /// </para>
+    /// <para>
+    /// Forcing <c>0</c> keeps Kestrel on Secure Transport, which serves the concurrency but has no TLS
+    /// 1.3. <see cref="OriginServer"/> therefore pins its listener to TLS 1.2 on macOS
+    /// (<see cref="TitaniumCliHost.OriginSslProtocol"/>), and the native peers raise their upstream
+    /// TLS minimum to match, so every arm still compares the same origin configuration.
+    /// <c>TWP_RPS_MACOS_ORIGIN_NETWORKFRAMEWORK=1</c> keeps the inherited backend instead, which is what
+    /// re-testing a .NET preview that fixes the upstream issue needs.
+    /// </para>
+    /// </remarks>
+    private static Dictionary<string, string> OriginChildEnv(Dictionary<string, string> childEnv)
+    {
+        if (!OperatingSystem.IsMacOS() || TitaniumCliHost.MacOsOriginNetworkFramework)
+            return childEnv;
+
+        return new Dictionary<string, string>(childEnv, StringComparer.Ordinal)
+        {
+            [TitaniumCliHost.NetworkFrameworkEnvironmentVariable] = "0"
+        };
     }
 
     private static Process StartChild(string exe, string args, IReadOnlyDictionary<string, string>? extraEnv = null)

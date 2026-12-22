@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.IO;
 using System.Text;
 using System.Threading;
@@ -33,6 +34,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         return WriteAsync(data, cancellationToken: cancellationToken);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask CopyBodyAsync(RequestResponseBase requestResponse, bool useOriginalHeaderValues,
         IHttpStreamWriter writer, TransformationMode transformation, bool isRequest, SessionEventArgs args,
         CancellationToken cancellationToken)
@@ -142,6 +144,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         var originalContentLength = requestResponse.OriginalContentLength;
         var originalIsChunked = requestResponse.OriginalIsChunked;
 
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
         async ValueTask writeFramed(byte[] data)
         {
             if (data.Length == 0) return;
@@ -158,6 +161,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
             }
         }
 
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
         async ValueTask writeTerminator()
         {
             if (isChunked)
@@ -328,12 +332,28 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     }
 
     /// <summary>
+    ///     Appends the exact bytes <see cref="WriteBodyChunkedAsync" /> would write (one chunk, the terminating
+    ///     zero chunk, the trailer block and the final blank line) to <paramref name="headerBuilder" />.
+    /// </summary>
+    private static void AppendChunkedBody(HeaderBuilder headerBuilder, byte[] data, HeaderCollection? trailingHeaders)
+    {
+        headerBuilder.Write(data.Length.ToString("x2"));
+        headerBuilder.WriteLine();
+        headerBuilder.WriteRaw(data);
+        headerBuilder.WriteLine();
+        headerBuilder.Write("0");
+        headerBuilder.WriteLine();
+        ChunkedTrailerHelper.AppendTrailingHeaders(headerBuilder, trailingHeaders);
+    }
+
+    /// <summary>
     ///     Copies the given input bytes to output stream chunked
     /// </summary>
     /// <param name="data"></param>
     /// <param name="trailingHeaders">Optional trailer headers to emit after the terminating zero-length chunk.</param>
     /// <param name="cancellationToken"></param>
     /// <returns></returns>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask WriteBodyChunkedAsync(byte[] data, HeaderCollection? trailingHeaders,
         CancellationToken cancellationToken)
     {
@@ -354,6 +374,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     /// <param name="writer"></param>
     /// <param name="cancellationToken"></param>
     /// <returns></returns>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask CopyBodyChunkedAsync(IHttpStreamWriter writer, bool isRequest, SessionEventArgs args,
         CancellationToken cancellationToken)
     {
@@ -402,6 +423,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     /// <param name="count"></param>
     /// <param name="cancellationToken"></param>
     /// <returns></returns>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask CopyBytesToStream(IHttpStreamWriter writer, long count, bool isRequest, SessionEventArgs args, // NOSONAR S3776 -- This protocol/state-machine path shares mutable parsing or transport state; splitting it further would create disproportionate regression risk.
         CancellationToken cancellationToken)
     {
@@ -516,27 +538,48 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
     protected ValueTask WriteAsync(RequestResponseBase requestResponse, HeaderBuilder headerBuilder,
         CancellationToken cancellationToken = default)
     {
-        var body = requestResponse.CompressBodyAndUpdateContentLength();
-        headerBuilder.WriteHeaders(requestResponse.Headers);
+        return WriteAsync(requestResponse, headerBuilder, deferHeadersForBody: false, cancellationToken);
+    }
 
-        // Fixed-length body up to one large-copy grain: one SslStream/NetworkStream write
-        // (headers+body) instead of a header-only TLS record + body records, which helps on
-        // delay-sensitive links.
-        if (body != null
-            && body.Length <= 64 * 1024
-            && !requestResponse.IsChunked
-            && !requestResponse.HasTrailingHeaders)
+    /// <summary>
+    ///     Writes the request/response headers and body. With <paramref name="deferHeadersForBody" /> and no body
+    ///     in memory, the header block is held (see <see cref="TryDeferHeaders" />) so the body copy the caller
+    ///     starts next, which writes at once, sends it together with the first body bytes in one transport write.
+    /// </summary>
+    protected ValueTask WriteAsync(RequestResponseBase requestResponse, HeaderBuilder headerBuilder,
+        bool deferHeadersForBody, CancellationToken cancellationToken)
+    {
+        if (requestResponse.TryAppendSplicedHeaders(headerBuilder, out var includedBody))
         {
-            headerBuilder.WriteRaw(body);
-            var coalesceVt = WriteHeadersAsync(headerBuilder, cancellationToken);
-            if (coalesceVt.IsCompletedSuccessfully)
+            var splicedVt = WriteHeadersAsync(headerBuilder, cancellationToken);
+            if (!includedBody)
+                return splicedVt;
+
+            if (splicedVt.IsCompletedSuccessfully)
             {
                 requestResponse.IsBodySent = true;
                 return default;
             }
 
-            return MarkBodySentAfterWriteAsync(coalesceVt, requestResponse);
+            return MarkBodySentAfterWriteAsync(splicedVt, requestResponse);
         }
+
+        var body = requestResponse.CompressBodyAndUpdateContentLength();
+        headerBuilder.WriteHeaders(requestResponse.Headers);
+
+        if (body == null && deferHeadersForBody && IsNetworkStream && TryDeferHeaders(headerBuilder))
+            return default;
+
+        // Fixed-length body up to one large-copy grain: one SslStream/NetworkStream write
+        // (headers+body) instead of a header-only TLS record + body records, which helps on
+        // delay-sensitive links.
+        if (TryWriteFixedBody(requestResponse, headerBuilder, body, cancellationToken, out ValueTask fixedWrite))
+            return fixedWrite;
+
+        // Chunked body in memory (and trailers, if any): headers, chunk, terminator and trailers leave in one
+        // write instead of the header block plus seven small ones.
+        if (TryWriteChunkedBody(requestResponse, headerBuilder, body, cancellationToken, out ValueTask chunkedWrite))
+            return chunkedWrite;
 
         var headersVt = WriteHeadersAsync(headerBuilder, cancellationToken);
         if (body == null)
@@ -558,6 +601,52 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         return WriteHeadersThenBodyAsync(headersVt, body, requestResponse, cancellationToken);
     }
 
+    private bool TryWriteFixedBody(RequestResponseBase requestResponse, HeaderBuilder headerBuilder, byte[]? body,
+        CancellationToken cancellationToken, out ValueTask write)
+    {
+        if (body == null || body.Length > 64 * 1024 || requestResponse.IsChunked || requestResponse.HasTrailingHeaders)
+        {
+            write = default;
+            return false;
+        }
+
+        headerBuilder.WriteRaw(body);
+        var coalesceVt = WriteHeadersAsync(headerBuilder, cancellationToken);
+        if (coalesceVt.IsCompletedSuccessfully)
+        {
+            requestResponse.IsBodySent = true;
+            write = default;
+            return true;
+        }
+
+        write = MarkBodySentAfterWriteAsync(coalesceVt, requestResponse);
+        return true;
+    }
+
+    private bool TryWriteChunkedBody(RequestResponseBase requestResponse, HeaderBuilder headerBuilder, byte[]? body,
+        CancellationToken cancellationToken, out ValueTask write)
+    {
+        if (body == null || body.Length > 64 * 1024 || !requestResponse.IsChunked)
+        {
+            write = default;
+            return false;
+        }
+
+        AppendChunkedBody(headerBuilder, body,
+            requestResponse.HasTrailingHeaders ? requestResponse.TrailingHeaders : null);
+        var chunkedVt = WriteHeadersAsync(headerBuilder, cancellationToken);
+        if (chunkedVt.IsCompletedSuccessfully)
+        {
+            requestResponse.IsBodySent = true;
+            write = default;
+            return true;
+        }
+
+        write = MarkBodySentAfterWriteAsync(chunkedVt, requestResponse);
+        return true;
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private static async ValueTask MarkBodySentAfterWriteAsync(ValueTask writeVt,
         RequestResponseBase requestResponse)
     {
@@ -565,6 +654,7 @@ internal partial class HttpStream : Stream, IHttpStreamWriter, IHttpStreamReader
         requestResponse.IsBodySent = true;
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask WriteHeadersThenBodyAsync(ValueTask headersVt, byte[] body,
         RequestResponseBase requestResponse, CancellationToken cancellationToken)
     {

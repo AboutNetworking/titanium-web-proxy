@@ -7,6 +7,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using Titanium.Tls;
 using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Extensions;
 using Titanium.Web.Proxy.Helpers;
@@ -40,7 +41,15 @@ public partial class ProxyServer
             certificate = endPoint.GenericCertificate;
         }
 
-        var sslStream = new SslStream(clientConnection.GetStream(), leaveInnerStreamOpen: false);
+        var networkStream = clientConnection.GetStream();
+        if (UseManagedTlsStack)
+        {
+            await HandleWebTransportManagedClientAsync(endPoint, clientConnection, networkStream, certificate, cancellationTokenSource)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        var sslStream = new SslStream(networkStream, leaveInnerStreamOpen: false);
         try
         {
             var options = new SslServerAuthenticationOptions
@@ -82,6 +91,55 @@ public partial class ProxyServer
         await HandleWebTransportHttp11Async(endPoint, clientStream, cancellationTokenSource.Token).ConfigureAwait(false);
     }
 
+    private async Task HandleWebTransportManagedClientAsync(
+        WebTransportProxyEndPoint endPoint,
+        TcpClientConnection clientConnection,
+        Stream networkStream,
+        X509Certificate2 certificate,
+        CancellationTokenSource cancellationTokenSource)
+    {
+        var managed = CreateManagedTlsStream(networkStream, leaveInnerStreamOpen: false);
+        try
+        {
+            var options = new SslServerAuthenticationOptions
+            {
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                ApplicationProtocols = endPoint.Options.AllowHttp11Upgrade
+                    ? SslExtensions.Http2AndHttp11ProtocolAsList
+                    : SslExtensions.Http2ProtocolAsList,
+            };
+            ApplyListenerTlsPolicy(options);
+            CertificateManager.ConfigureServerCertificate(options, certificate);
+            await AwaitPendingClientHelloAsync(clientConnection).ConfigureAwait(false);
+            await managed.AuthenticateAsServerAsync(options, cancellationTokenSource.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            ProxyDiagnostics.ReportBenign(logger, "WebTransport client handshake failed", ex);
+            await managed.DisposeAsync().ConfigureAwait(false);
+            return;
+        }
+
+        var negotiated = managed.NegotiatedApplicationProtocol;
+        var http11 = endPoint.Options.AllowHttp11Upgrade
+            && (negotiated == SslApplicationProtocol.Http11 || negotiated.Protocol.Length == 0);
+        if (negotiated != SslApplicationProtocol.Http2 && !http11)
+        {
+            await managed.DisposeAsync().ConfigureAwait(false);
+            return;
+        }
+
+        clientConnection.NegotiatedApplicationProtocol = negotiated;
+        var clientStream = new HttpClientStream(this, clientConnection, managed, BufferPool, cancellationTokenSource.Token);
+        if (negotiated == SslApplicationProtocol.Http2)
+        {
+            await SendWebTransportAsync(clientStream, endPoint, cancellationTokenSource).ConfigureAwait(false);
+            return;
+        }
+
+        await HandleWebTransportHttp11Async(endPoint, clientStream, cancellationTokenSource.Token).ConfigureAwait(false);
+    }
+
     private async Task SendWebTransportAsync(HttpClientStream clientStream, WebTransportProxyEndPoint endPoint,
         CancellationTokenSource cancellationTokenSource)
     {
@@ -106,7 +164,7 @@ public partial class ProxyServer
         if (endPoint.Options.RequireAuth && !await WebTransportAuthenticatedAsync(endPoint, session).ConfigureAwait(false))
         {
             session.GenericResponse("proxy authentication required", HttpStatusCode.ProxyAuthenticationRequired,
-                [new HttpHeader("proxy-authenticate", "Basic realm=\"webtransport\"")]);
+                BuildListenerProxyAuthenticateHeaders("webtransport", listenerBasicAuth: true));
             return;
         }
 
@@ -155,7 +213,7 @@ public partial class ProxyServer
 
             var opened = await WebTransportOrigin.OpenHttp11Async(
                 endPoint.Options.OriginHost, endPoint.Options.OriginPort, endPoint.Options.OriginHttps,
-                path, ctx.CancellationToken).ConfigureAwait(false);
+                path, ctx.CancellationToken, UseManagedTlsStack, ManagedTlsOptions()).ConfigureAwait(false);
             if (opened is null)
             {
                 session.GenericResponse("webtransport origin upgrade failed", HttpStatusCode.BadGateway);
@@ -249,7 +307,7 @@ public partial class ProxyServer
                 .ConfigureAwait(false))
         {
             await WriteHttp11StatusAsync(clientStream, 407, "Proxy Authentication Required", cancellationToken,
-                "Proxy-Authenticate: Basic realm=\"webtransport\"\r\n").ConfigureAwait(false);
+                BuildWebTransportHttp11AuthenticateHeaders()).ConfigureAwait(false);
             return;
         }
 
@@ -273,7 +331,7 @@ public partial class ProxyServer
 
         var opened = await WebTransportOrigin.OpenHttp11Async(
             endPoint.Options.OriginHost, endPoint.Options.OriginPort, endPoint.Options.OriginHttps,
-            path, cancellationToken).ConfigureAwait(false);
+            path, cancellationToken, UseManagedTlsStack, ManagedTlsOptions()).ConfigureAwait(false);
         if (opened is null)
         {
             await WriteHttp11StatusAsync(clientStream, 502, "Bad Gateway", cancellationToken).ConfigureAwait(false);
@@ -295,41 +353,31 @@ public partial class ProxyServer
     private async Task<bool> WebTransportAuthenticatedAsync(WebTransportProxyEndPoint endPoint, SessionEventArgs session)
     {
         var header = session.HttpClient.Request.Headers.GetFirstHeader("proxy-authorization")?.Value;
-        return await WebTransportAuthenticatedHeaderAsync(endPoint, header).ConfigureAwait(false);
+        return await WebTransportAuthenticatedHeaderAsync(endPoint, header, session).ConfigureAwait(false);
     }
 
-    private async Task<bool> WebTransportAuthenticatedHeaderAsync(WebTransportProxyEndPoint endPoint, string? header)
+    private async Task<bool> WebTransportAuthenticatedHeaderAsync(WebTransportProxyEndPoint endPoint, string? header,
+        SessionEventArgsBase? session = null)
     {
-        if (header is null || !header.StartsWith(WebTransportBasicPrefix, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
+        // Reuses the server-wide callbacks (Basic, Bearer, scheme) so a configured Bearer or scheme
+        // authenticator is honored on this listener instead of being silently replaced by Basic-only.
+        return await AuthenticateProxyAuthorizationHeaderAsync(session, header, endPoint.Options.AuthenticateFunc)
+            .ConfigureAwait(false);
+    }
 
-        string decoded;
-        try
-        {
-            decoded = Encoding.UTF8.GetString(Convert.FromBase64String(header[WebTransportBasicPrefix.Length..].Trim()));
-        }
-        catch (FormatException)
-        {
-            return false;
-        }
+    /// <summary>
+    ///     Every <c>Proxy-Authenticate</c> value a 407 from this listener should carry, so a client learns
+    ///     the schemes actually configured instead of assuming Basic.
+    /// </summary>
+    private string BuildWebTransportHttp11AuthenticateHeaders()
+    {
+        var builder = new StringBuilder();
+        foreach (var header in BuildListenerProxyAuthenticateHeaders("webtransport", listenerBasicAuth: true))
+            builder.Append(header.Name).Append(": ").Append(header.Value).Append("\r\n");
 
-        var split = decoded.IndexOf(':');
-        if (split <= 0)
-        {
-            return false;
-        }
+        if (builder.Length == 0) builder.Append("Proxy-Authenticate: Basic realm=\"webtransport\"\r\n");
 
-        var user = decoded[..split];
-        var password = decoded[(split + 1)..];
-        if (endPoint.Options.AuthenticateFunc is { } listenerAuth)
-        {
-            return await listenerAuth(user, password).ConfigureAwait(false);
-        }
-
-        return ProxyBasicAuthenticateFunc is not null
-            && await ProxyBasicAuthenticateFunc(null, user, password).ConfigureAwait(false);
+        return builder.ToString();
     }
 
     private static async Task WriteHttp11StatusAsync(Stream stream, int status, string reason, CancellationToken cancellationToken,

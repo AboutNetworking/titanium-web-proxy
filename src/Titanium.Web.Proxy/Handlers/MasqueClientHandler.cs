@@ -10,6 +10,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
+using Titanium.Tls;
 using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Extensions;
 using Titanium.Web.Proxy.Helpers;
@@ -42,6 +43,13 @@ public partial class ProxyServer
         }
 
         var networkStream = clientConnection.GetStream();
+        if (UseManagedTlsStack)
+        {
+            await HandleMasqueManagedClientAsync(endPoint, clientConnection, networkStream, certificate, cancellationTokenSource)
+                .ConfigureAwait(false);
+            return;
+        }
+
         var sslStream = new SslStream(networkStream, leaveInnerStreamOpen: false);
         try
         {
@@ -78,6 +86,56 @@ public partial class ProxyServer
 
         clientConnection.NegotiatedApplicationProtocol = negotiated;
         var clientStream = new HttpClientStream(this, clientConnection, sslStream, BufferPool, cancellationTokenSource.Token);
+        if (negotiated == SslApplicationProtocol.Http2)
+        {
+            await SendMasqueAsync(clientStream, endPoint, cancellationTokenSource).ConfigureAwait(false);
+            return;
+        }
+
+        await HandleMasqueHttp11Async(endPoint, clientConnection, clientStream, cancellationTokenSource).ConfigureAwait(false);
+    }
+
+    private async Task HandleMasqueManagedClientAsync(
+        MasqueProxyEndPoint endPoint,
+        TcpClientConnection clientConnection,
+        Stream networkStream,
+        X509Certificate2 certificate,
+        CancellationTokenSource cancellationTokenSource)
+    {
+        var managed = CreateManagedTlsStream(networkStream, leaveInnerStreamOpen: false);
+        try
+        {
+            var options = new SslServerAuthenticationOptions
+            {
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                ApplicationProtocols = endPoint.Options.AllowHttp11Upgrade
+                    ? SslExtensions.Http2AndHttp11ProtocolAsList
+                    : SslExtensions.Http2ProtocolAsList,
+            };
+            ApplyListenerTlsPolicy(options);
+            CertificateManager.ConfigureServerCertificate(options, certificate);
+
+            await AwaitPendingClientHelloAsync(clientConnection).ConfigureAwait(false);
+            await managed.AuthenticateAsServerAsync(options, cancellationTokenSource.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            ProxyDiagnostics.ReportBenign(logger, "MASQUE client handshake failed", ex);
+            await managed.DisposeAsync().ConfigureAwait(false);
+            return;
+        }
+
+        var negotiated = managed.NegotiatedApplicationProtocol;
+        var http11Upgrade = endPoint.Options.AllowHttp11Upgrade
+            && (negotiated == SslApplicationProtocol.Http11 || negotiated.Protocol.Length == 0);
+        if (negotiated != SslApplicationProtocol.Http2 && !http11Upgrade)
+        {
+            await managed.DisposeAsync().ConfigureAwait(false);
+            return;
+        }
+
+        clientConnection.NegotiatedApplicationProtocol = negotiated;
+        var clientStream = new HttpClientStream(this, clientConnection, managed, BufferPool, cancellationTokenSource.Token);
         if (negotiated == SslApplicationProtocol.Http2)
         {
             await SendMasqueAsync(clientStream, endPoint, cancellationTokenSource).ConfigureAwait(false);
@@ -131,20 +189,36 @@ public partial class ProxyServer
                 return;
             }
 
+            var requestTarget = requestLine.RequestUri.GetString();
+
             if (endPoint.Options.RequireAuth
-                && !await AuthenticatedHeaderAsync(endPoint, headers.GetFirstHeader("proxy-authorization")?.Value)
+                && !await AuthenticatedHeaderAsync(endPoint, headers.GetFirstHeader("proxy-authorization")?.Value,
+                        requestLine.Method, requestTarget)
                     .ConfigureAwait(false))
             {
+                // The listener's own Basic callback is a credential authority even when no server-wide one
+                // is configured, so its challenge must still offer Basic.
                 await WriteHttp11Async(clientStream, 407, "Proxy Authentication Required",
-                    "proxy authentication required", cancellationToken).ConfigureAwait(false);
+                        "proxy authentication required", cancellationToken,
+                        listenerBasicAuth: endPoint.Options.AuthenticateFunc is not null)
+                    .ConfigureAwait(false);
                 return;
             }
 
-            if (!ConnectUdpPath.TryParse(requestLine.RequestUri.GetString(), out var host, out var port))
+            if (!ConnectUdpPath.TryParse(requestTarget, out var host, out var port))
             {
                 await WriteHttp11Async(clientStream, 400, "Bad Request",
                     "connect-udp path is not /.well-known/masque/udp/{host}/{port}/", cancellationToken)
                     .ConfigureAwait(false);
+                return;
+            }
+
+            var mitm = await ResolveConnectUdpQuicSetupAsync(endPoint, host, port, session: null, cancellationToken)
+                .ConfigureAwait(false);
+            if (mitm.Denied)
+            {
+                await WriteHttp11Async(clientStream, 403, "Forbidden",
+                    "connect-udp target was rejected", cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -182,7 +256,7 @@ public partial class ProxyServer
             try
             {
                 await MasqueTunnel.RelayAsync(endPoint, inbound.Reader, clientStream, opened.Socket, logger,
-                    relayStop.Token).ConfigureAwait(false);
+                    relayStop.Token, mitm.Setup).ConfigureAwait(false);
             }
             finally
             {
@@ -260,42 +334,12 @@ public partial class ProxyServer
         return value.Split(',').Any(part => part.Trim().Equals(token, StringComparison.OrdinalIgnoreCase));
     }
 
-    private async Task<bool> AuthenticatedHeaderAsync(MasqueProxyEndPoint endPoint, string? header)
+    private async Task<bool> AuthenticatedHeaderAsync(MasqueProxyEndPoint endPoint, string? header,
+        string? method = null, string? uri = null)
     {
-        if (header is null || !header.StartsWith(BasicPrefix, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        string decoded;
-        try
-        {
-            decoded = Encoding.UTF8.GetString(Convert.FromBase64String(header[BasicPrefix.Length..].Trim()));
-        }
-        catch (FormatException)
-        {
-            return false;
-        }
-
-        var split = decoded.IndexOf(':');
-        if (split <= 0)
-        {
-            return false;
-        }
-
-        var user = decoded[..split];
-        var password = decoded[(split + 1)..];
-        if (endPoint.Options.AuthenticateFunc is { } listenerAuth)
-        {
-            return await listenerAuth(user, password).ConfigureAwait(false);
-        }
-
-        if (ProxyBasicAuthenticateFunc is null)
-        {
-            return false;
-        }
-
-        return await ProxyBasicAuthenticateFunc(null, user, password).ConfigureAwait(false);
+        return await AuthenticateProxyAuthorizationHeaderAsync(null, header, endPoint.Options.AuthenticateFunc,
+                method, uri)
+            .ConfigureAwait(false);
     }
 
     private static async Task PumpHttp11CapsulesAsync(HttpClientStream clientStream,
@@ -329,8 +373,8 @@ public partial class ProxyServer
         }
     }
 
-    private static async Task WriteHttp11Async(Stream stream, int status, string reason, string? body,
-        CancellationToken cancellationToken)
+    private async Task WriteHttp11Async(Stream stream, int status, string reason, string? body,
+        CancellationToken cancellationToken, bool listenerBasicAuth = false)
     {
         var payload = body is null ? ReadOnlyMemory<byte>.Empty : Encoding.UTF8.GetBytes(body).AsMemory();
         string head;
@@ -340,7 +384,7 @@ public partial class ProxyServer
         }
         else
         {
-            var authenticate = status == 407 ? "Proxy-Authenticate: Basic realm=\"masque\"\r\n" : string.Empty;
+            var authenticate = status == 407 ? BuildHttp11AuthenticateHeaders(listenerBasicAuth) : string.Empty;
             head = $"HTTP/1.1 {status} {reason}\r\nConnection: close\r\n{authenticate}Content-Length: {payload.Length}\r\n\r\n";
         }
 
@@ -349,6 +393,24 @@ public partial class ProxyServer
         {
             await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    ///     Every <c>Proxy-Authenticate</c> value a 407 from this listener should carry, so a client learns
+    ///     the schemes actually configured instead of assuming Basic.
+    /// </summary>
+    private string BuildHttp11AuthenticateHeaders(bool listenerBasicAuth)
+    {
+        var builder = new StringBuilder();
+
+        // The listener's own Basic callback is the credential authority when it is configured, so Basic
+        // must stay offered even with no server-wide Basic callback.
+        foreach (var header in BuildListenerProxyAuthenticateHeaders("masque", listenerBasicAuth))
+            builder.Append(header.Name).Append(": ").Append(header.Value).Append("\r\n");
+
+        if (builder.Length == 0) builder.Append("Proxy-Authenticate: Basic realm=\"masque\"\r\n");
+
+        return builder.ToString();
     }
 
     private static string ReasonPhrase(int status) => status switch
@@ -383,7 +445,7 @@ public partial class ProxyServer
         if (endPoint.Options.RequireAuth && !await AuthenticatedAsync(endPoint, session).ConfigureAwait(false))
         {
             session.GenericResponse("proxy authentication required", HttpStatusCode.ProxyAuthenticationRequired,
-                [new HttpHeader("proxy-authenticate", "Basic realm=\"masque\"")]);
+                BuildListenerProxyAuthenticateHeaders("masque", listenerBasicAuth: true));
             endPoint.Reject();
             return;
         }
@@ -411,6 +473,14 @@ public partial class ProxyServer
         if (!ConnectUdpPath.TryParse(request.RequestUriString, out var host, out var port))
         {
             Reject(session, endPoint, 400, "connect-udp path is not /.well-known/masque/udp/{host}/{port}/");
+            return;
+        }
+
+        var mitm = await ResolveConnectUdpQuicSetupAsync(endPoint, host, port, session, ctx.CancellationToken)
+            .ConfigureAwait(false);
+        if (mitm.Denied)
+        {
+            Reject(session, endPoint, 403, "connect-udp target was rejected");
             return;
         }
 
@@ -476,7 +546,7 @@ public partial class ProxyServer
         {
             try
             {
-                await MasqueTunnel.RelayAsync(endPoint, inbound.Reader, body, udp, logger, token).ConfigureAwait(false);
+                await MasqueTunnel.RelayAsync(endPoint, inbound.Reader, body, udp, logger, token, mitm.Setup).ConfigureAwait(false);
             }
             finally
             {
@@ -496,40 +566,11 @@ public partial class ProxyServer
     private async Task<bool> AuthenticatedAsync(MasqueProxyEndPoint endPoint, SessionEventArgs session)
     {
         var header = session.HttpClient.Request.Headers.GetFirstHeader("proxy-authorization")?.Value;
-        if (header is null || !header.StartsWith(BasicPrefix, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
 
-        string decoded;
-        try
-        {
-            decoded = Encoding.UTF8.GetString(Convert.FromBase64String(header[BasicPrefix.Length..].Trim()));
-        }
-        catch (FormatException)
-        {
-            return false;
-        }
-
-        var split = decoded.IndexOf(':');
-        if (split <= 0)
-        {
-            return false;
-        }
-
-        var user = decoded[..split];
-        var password = decoded[(split + 1)..];
-        if (endPoint.Options.AuthenticateFunc is { } listenerAuth)
-        {
-            return await listenerAuth(user, password).ConfigureAwait(false);
-        }
-
-        if (ProxyBasicAuthenticateFunc is null)
-        {
-            return false;
-        }
-
-        return await ProxyBasicAuthenticateFunc(session, user, password).ConfigureAwait(false);
+        // Reuses the server-wide callbacks (Basic, Bearer, scheme) with the listener's own Basic
+        // callback taking precedence, exactly as the ordinary request pipeline does.
+        return await AuthenticateProxyAuthorizationHeaderAsync(session, header, endPoint.Options.AuthenticateFunc)
+            .ConfigureAwait(false);
     }
 
     private static void Reject(SessionEventArgs session, MasqueProxyEndPoint endPoint, int status, string body)

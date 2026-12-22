@@ -116,6 +116,18 @@ dotnet test tests/Titanium.Manager.Tests/Titanium.Manager.Tests.csproj -c Releas
 dotnet test tests/Titanium.Plus.Tests/Titanium.Plus.Tests.csproj -c Release --filter "FullyQualifiedName~AgentConfigCorpusTests"
 ```
 
+## TLS handshake corpus (`corpus/tls-handshake`)
+
+`.hex` seeds for the managed handshake engine. One seed carries each handshake type: ClientHello (1), ServerHello (2), NewSessionTicket (4), EndOfEarlyData (5), EncryptedExtensions (8), Certificate (11), CertificateRequest (13), CertificateVerify (15), Finished (20), and KeyUpdate (24). `CorpusRunnerTests` loads every seed, checks that set, truncates every prefix, and applies a fixed-seed mutation. `TlsFuzzTarget.Handshake` drives a client and a server engine and the handshake readers. A bad input closes or waits. It must not throw.
+
+SharpFuzz is optional and not a dependency. A console project that references the test assembly can call `Fuzzer.OutOfProcess.Run(TlsFuzzTarget.Handshake)` under `afl-fuzz`, with this folder as the corpus after the `.hex` seeds are expanded to raw bytes.
+
+`SeededSampleAgreesWithOpenSsl` is the differential handshake sample. `TITANIUM_FUZZ_HANDSHAKES` defaults to 500 and `TITANIUM_FUZZ_SEED` defaults to 8446. A failure message includes the seed and the draw index. `ChunkingChaosTests` fragments the same handshake and record path down to one-byte reads.
+
+```powershell
+dotnet test tests/Titanium.Tls.Tests -c Release --filter FullyQualifiedName~CorpusRunnerTests
+```
+
 ## Adding a seed
 
 1. Write the `.case` file with the right prefix and a `reason:`.
@@ -130,8 +142,9 @@ Each is now a documented `FormatException` / `ProxyHttpException`.
 
 ## Known gaps (documented, not fixed here)
 
-- **Malformed origin header line in the transparent/reverse path** (no colon) raises `FormatException`. The client
-  connection closes without a 502 because the origin-failure answer only covers socket-level errors.
+- **Malformed origin header line in the transparent/reverse path** (no colon, or a header line cut off by FIN)
+  is an origin failure. The proxy answers **502** before the client is left waiting. A short epoll read that
+  already saw peer shutdown must recv the queued EOF immediately; parking for another edge hangs the client.
 - **EOF inside a header block** is treated as the end of the headers, so a request cut off mid-headers parses as a
   complete (shorter) request. `no-terminating-blank-line` pins the current behavior. A body cut short is covered
   separately (`invalid-chunk-truncated-body`, `invalid-chunk-missing-last-chunk`) and is never relayed as complete.

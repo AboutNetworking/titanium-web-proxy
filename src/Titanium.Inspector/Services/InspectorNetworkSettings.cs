@@ -23,6 +23,8 @@ public static class InspectorNetworkSettings
         interception.UpstreamProxyAddress = FormatUpstreamUri(settings);
         interception.PreferHttp2 = settings.EnableHttp2;
         interception.PreferHttp3 = settings.EnableHttp3;
+        interception.EnableExplicitHttp3 = settings.EnableExplicitHttp3;
+        interception.PreferManagedStack = settings.UseManagedStack;
         interception.OutboundTlsProtocols = MapOutboundTls(settings.OutboundTlsPreset);
         interception.ReuseServerConnections = settings.ReuseServerConnections;
         interception.WinAuthHosts = settings.WinAuthHosts;
@@ -119,6 +121,7 @@ public static class InspectorNetworkSettings
         settings.UpstreamProxyPort = DefaultUpstreamPort;
         settings.EnableHttp2 = true;
         settings.EnableHttp3 = true;
+        settings.EnableExplicitHttp3 = false;
         settings.OutboundTlsPreset = TlsDefault;
         settings.ReuseServerConnections = true;
         settings.WinAuthHosts = string.Empty;
