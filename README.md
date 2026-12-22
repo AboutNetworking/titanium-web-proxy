@@ -1,3 +1,12 @@
+## Fork 同步记录 · 2026-12-22
+
+当前代码基于下列稳定版本。
+
+- 同步前的 Fork 提交为 [`9e71608d204e5b67085656dd6b355813929801e4`](https://github.com/justcoding121/titanium-web-proxy/commit/9e71608d204e5b67085656dd6b355813929801e4)。
+- 稳定版采用 [GitHub Release v8.0.12](https://github.com/justcoding121/titanium-web-proxy/releases/tag/v8.0.12)，对应提交为 [`54d95bdeae34e26ae55a43ee146e6d8faad26abd`](https://github.com/justcoding121/titanium-web-proxy/commit/54d95bdeae34e26ae55a43ee146e6d8faad26abd)。
+
+---
+
 # Titanium Web Proxy
 
 Embeddable .NET HTTP(S) and man-in-the-middle (MITM) proxy library, standalone CLI and Kubernetes reverse proxy, and desktop MITM inspector — on Windows, Linux, and macOS.
